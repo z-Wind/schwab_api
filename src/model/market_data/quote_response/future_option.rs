@@ -96,7 +96,7 @@ pub struct QuoteFutureOption {
     /// example: 52.93
     ///
     /// Mark price
-    pub mark: i64,
+    pub mark: Number,
 
     /// example: -0.04
     ///

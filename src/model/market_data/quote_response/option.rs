@@ -86,18 +86,21 @@ pub struct QuoteOption {
     /// example: 126.99
     ///
     /// Indicative Ask Price applicable only for Indicative Option Symbols
-    pub ind_ask_price: Number,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ind_ask_price: Option<Number>,
 
     /// example: 126.99
     ///
     /// Indicative Bid Price applicable only for Indicative Option Symbols
-    pub ind_bid_price: Number,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ind_bid_price: Option<Number>,
 
     /// example: 126.99
     ///
     /// Indicative Quote Time in milliseconds since Epoch applicable only for Indicative Option Symbols
+    #[serde(skip_serializing_if = "Option::is_none")]
     #[serde_as(as = "TimestampMilliSeconds<i64>")]
-    pub ind_quote_time: chrono::DateTime<chrono::Utc>,
+    pub ind_quote_time: Option<chrono::DateTime<chrono::Utc>>,
 
     /// example: -0.0067
     ///
@@ -150,7 +153,7 @@ pub struct QuoteOption {
     /// example: 317
     ///
     /// Open Interest
-    pub open_interest: Number,
+    pub open_interest: i64,
 
     /// example: 52.8
     ///
