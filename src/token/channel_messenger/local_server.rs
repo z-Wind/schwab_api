@@ -24,7 +24,7 @@ const SERVER_SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(10);
 
 /// RAII guard that ensures the local HTTPS server gracefully shuts down
 /// and releases its bound port when dropped (on success, error, or cancellation).
-struct ServerShutdownGuard(Handle);
+struct ServerShutdownGuard(Handle<SocketAddr>);
 
 impl Drop for ServerShutdownGuard {
     fn drop(&mut self) {

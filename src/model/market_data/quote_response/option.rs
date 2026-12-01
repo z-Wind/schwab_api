@@ -99,7 +99,7 @@ pub struct QuoteOption {
     ///
     /// Indicative Quote Time in milliseconds since Epoch applicable only for Indicative Option Symbols
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[serde_as(as = "TimestampMilliSeconds<i64>")]
+    #[serde_as(as = "Option<TimestampMilliSeconds<i64>>")]
     pub ind_quote_time: Option<chrono::DateTime<chrono::Utc>>,
 
     /// example: -0.0067
