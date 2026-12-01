@@ -5,7 +5,7 @@ use axum::{
     response::{Html, IntoResponse, Response},
     routing::get,
 };
-use axum_server::tls_rustls::RustlsConfig;
+use axum_server::{Handle, tls_rustls::RustlsConfig};
 use http::StatusCode;
 use oauth2::CsrfToken;
 use std::{net::SocketAddr, path::Path, result::Result};
@@ -15,6 +15,23 @@ use url::Url;
 
 use super::{AuthContext, ChannelMessenger};
 use crate::{error::Error, token::auth::AuthRequest};
+
+/// Maximum duration to wait for the OAuth callback before timing out.
+const AUTH_CALLBACK_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Graceful shutdown period allowing in-flight HTTP responses to finish flushing.
+const SERVER_SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(10);
+
+/// RAII guard that ensures the local HTTPS server gracefully shuts down
+/// and releases its bound port when dropped (on success, error, or cancellation).
+struct ServerShutdownGuard(Handle);
+
+impl Drop for ServerShutdownGuard {
+    fn drop(&mut self) {
+        tracing::debug!("triggering graceful shutdown for local HTTPS server");
+        self.0.graceful_shutdown(Some(SERVER_SHUTDOWN_GRACE_PERIOD));
+    }
+}
 
 #[derive(Debug)]
 pub struct LocalServerMessenger {
@@ -63,15 +80,15 @@ impl LocalServerMessenger {
         );
 
         let config = RustlsConfig::from_pem_file(cert_path, key_path)
-        .await
-        .map_err(|e| {
-            tracing::error!(
-                error = %e,
-                certs_dir = %certs_dir.display(),
-                "failed to load TLS certificates; ensure cert.pem and key.pem exist and are valid"
-            );
-            Error::Config(format!("Failed to load certificates: {e}"))
-        })?;
+            .await
+            .map_err(|e| {
+                tracing::error!(
+                    error = %e,
+                    certs_dir = %certs_dir.display(),
+                    "failed to load TLS certificates; ensure cert.pem and key.pem exist and are valid"
+                );
+                Error::Config(format!("Failed to load certificates: {e}"))
+            })?;
 
         tracing::info!("HTTPS server configuration initialized successfully");
 
@@ -90,7 +107,8 @@ impl ChannelMessenger for LocalServerMessenger {
     async fn with_context(&mut self, context: AuthContext) -> Result<(), Error> {
         tracing::debug!("configuring local server messenger with auth context");
 
-        let (tx, rx) = async_channel::unbounded();
+        // A bounded channel of capacity 1 is sufficient for a single OAuth callback.
+        let (tx, rx) = async_channel::bounded(1);
         let csrf = context.csrf;
         let redirect_uri = context.redirect_url;
 
@@ -111,16 +129,27 @@ impl ChannelMessenger for LocalServerMessenger {
 
     #[instrument(skip(self))]
     async fn send_auth_message(&self) -> Result<(), Error> {
-        let auth_url = self.auth_url.as_ref().ok_or_else(|| {
-            tracing::error!("auth URL not configured; with_context must be called first");
-            Error::ChannelMessenger("No auth_url configured".to_string())
-        })?;
+        let auth_url = self
+            .auth_url
+            .as_ref()
+            .ok_or_else(|| {
+                tracing::error!("auth URL not configured; with_context must be called first");
+                Error::ChannelMessenger("No auth_url configured".to_string())
+            })?
+            .clone();
 
         tracing::info!("opening browser for user authorization");
 
-        open::that(auth_url.as_ref()).inspect_err(|e| {
-            tracing::error!(error = %e, "failed to open browser");
-        })?;
+        // Offload blocking browser launch to Tokio's blocking thread pool.
+        tokio::task::spawn_blocking(move || open::that(auth_url.as_ref()))
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, "browser open task panicked or was cancelled");
+                Error::ChannelMessenger(format!("Failed to join browser open task: {e}"))
+            })?
+            .inspect_err(|e| {
+                tracing::error!(error = %e, "failed to open browser");
+            })?;
 
         tracing::debug!("browser opened successfully");
         Ok(())
@@ -144,31 +173,84 @@ impl ChannelMessenger for LocalServerMessenger {
             Error::ChannelMessenger("No SocketAddr configured".to_string())
         })?;
 
+        let rx = self.rx.as_ref().ok_or_else(|| {
+            tracing::error!("receiver channel not configured; with_context must be called first");
+            Error::ChannelMessenger("No rx channel configured".to_string())
+        })?;
+
         tracing::debug!(addr = %addr, "binding HTTPS server");
 
+        let handle = Handle::new();
+        let shutdown_guard = ServerShutdownGuard(handle.clone());
+
         let service = app(app_state).into_make_service();
-        tokio::spawn(axum_server::bind_rustls(addr, self.config.clone()).serve(service));
+        let config = self.config.clone();
+
+        let server_task = tokio::spawn(async move {
+            axum_server::bind_rustls(addr, config)
+                .handle(handle)
+                .serve(service)
+                .await
+        });
+        tokio::pin!(server_task);
 
         tracing::info!(addr = %addr, "HTTPS server started, waiting for callback");
 
-        let code = self
-            .rx
-            .as_ref()
-            .ok_or_else(|| {
-                tracing::error!(
-                    "receiver channel not configured; with_context must be called first"
-                );
-                Error::ChannelMessenger("No rx channel configured".to_string())
-            })?
-            .recv()
-            .await
-            .map_err(|e| {
-                tracing::error!(error = ?e, "failed to receive authorization code from channel");
-                Error::ChannelMessenger(format!("Channel receive error: {e:?}"))
-            })?;
+        // Race the callback receiver against server failures (e.g., port already in use)
+        // and an overall timeout so bind/startup errors fail immediately.
+        let result = tokio::select! {
+            recv_res = timeout(AUTH_CALLBACK_TIMEOUT, rx.recv()) => {
+                match recv_res {
+                    Ok(Ok(code)) => {
+                        tracing::info!("authorization code received from callback");
+                        Ok(code)
+                    }
+                    Ok(Err(e)) => {
+                        tracing::error!(error = ?e, "failed to receive authorization code from channel");
+                        Err(Error::ChannelMessenger(format!(
+                            "Channel receive error: {e:?}"
+                        )))
+                    }
+                    Err(_) => {
+                        tracing::error!("timed out waiting for OAuth callback");
+                        Err(Error::ChannelMessenger(
+                            "Timed out waiting for authorization callback".to_string(),
+                        ))
+                    }
+                }
+            }
+            server_res = &mut server_task => {
+                match server_res {
+                    Ok(Ok(())) => {
+                        tracing::error!("HTTPS server exited unexpectedly before receiving callback");
+                        Err(Error::ChannelMessenger(
+                            "Local HTTPS server stopped unexpectedly".to_string(),
+                        ))
+                    }
+                    Ok(Err(io_err)) => {
+                        tracing::error!(error = %io_err, addr = %addr, "local HTTPS server failed to bind or serve");
+                        Err(Error::ChannelMessenger(format!(
+                            "Local HTTPS server error on {addr}: {io_err}"
+                        )))
+                    }
+                    Err(join_err) => {
+                        tracing::error!(error = %join_err, "local HTTPS server task panicked");
+                        Err(Error::ChannelMessenger(format!(
+                            "Local HTTPS server task failed: {join_err}"
+                        )))
+                    }
+                }
+            }
+        };
 
-        tracing::info!("authorization code received from callback");
-        Ok(code)
+        // Explicitly drop the guard to trigger graceful shutdown if the server is still running,
+        // and wait for the server task to finish flushing the HTTP response and release the port.
+        drop(shutdown_guard);
+        if !server_task.is_finished() {
+            let _ = server_task.await;
+        }
+
+        result
     }
 }
 

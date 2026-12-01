@@ -189,10 +189,8 @@ impl<CM: ChannelMessenger> Authorizer<CM> {
     pub(super) async fn save(&self, path: &Path) -> Result<Token, Error> {
         tracing::info!("starting full authorization and token save flow");
 
-        let token = self
-            .authorize()
-            .await
-            .map_err(|e| Error::Token(e.to_string()))?;
+        // Propagate the original Error variant directly without flattening it into Error::Token.
+        let token = self.authorize().await?;
 
         token.save(path)?;
 
@@ -217,18 +215,18 @@ mod tests {
     fn client_id_static() -> &'static str {
         #[allow(clippy::option_env_unwrap)]
         option_env!("SCHWAB_API_KEY")
-            .expect("The environment variable SCHWAB_API_KEY sholud be set")
+            .expect("The environment variable SCHWAB_API_KEY should be set")
     }
 
     fn secret_static() -> &'static str {
         #[allow(clippy::option_env_unwrap)]
-        option_env!("SCHWAB_SECRET").expect("The environment variable SCHWAB_SECRET sholud be set")
+        option_env!("SCHWAB_SECRET").expect("The environment variable SCHWAB_SECRET should be set")
     }
 
     fn callback_url_static() -> &'static str {
         #[allow(clippy::option_env_unwrap)]
         option_env!("SCHWAB_CALLBACK_URL")
-            .expect("The environment variable SCHWAB_CALLBACK_URL sholud be set")
+            .expect("The environment variable SCHWAB_CALLBACK_URL should be set")
     }
 
     #[test(tokio::test)]

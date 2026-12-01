@@ -3,6 +3,7 @@
 use axum::extract::Query;
 use http::Uri;
 use oauth2::CsrfToken;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tracing::instrument;
 
 use super::{AuthContext, ChannelMessenger};
@@ -97,10 +98,20 @@ Please follow these instructions exactly:
 
 **************************************************************
 
-Redirect URL>"#
+Redirect URL> "#
         );
 
-        println!("{message}");
+        // Use async stdout and flush immediately so the inline prompt is visible without a trailing newline.
+        let mut stdout = tokio::io::stdout();
+        stdout
+            .write_all(message.as_bytes())
+            .await
+            .inspect_err(|e| {
+                tracing::error!(error = %e, "failed to write prompt to stdout");
+            })?;
+        stdout.flush().await.inspect_err(|e| {
+            tracing::error!(error = %e, "failed to flush stdout");
+        })?;
 
         tracing::info!(
             url_len = %auth_url.as_str().len(),
@@ -112,33 +123,43 @@ Redirect URL>"#
 
     #[instrument(skip(self))]
     async fn receive_auth_message(&self) -> Result<String, Error> {
-        tracing::info!("waiting for user to paste callback URL");
-
-        let mut input = String::new();
-        std::io::stdin().read_line(&mut input).inspect_err(|e| {
-            tracing::error!(error = %e, "failed to read from stdin");
-        })?;
-
-        tracing::debug!(
-            input_length = input.trim().len(),
-            "received input from user"
-        );
-
-        let uri: Uri = input.trim().parse().map_err(|e| {
-            tracing::error!(error = ?e, input = %input.trim(), "failed to parse input as URI");
-            Error::ChannelMessenger(format!("Invalid URI format: {e:?}"))
-        })?;
-
         let context = self.context.as_ref().ok_or_else(|| {
             tracing::error!("context not configured; with_context must be called first");
             Error::ChannelMessenger("No context configured".to_string())
         })?;
 
-        let csrf = &context.csrf;
+        tracing::info!("waiting for user to paste callback URL");
 
-        Self::uri_to_auth_code(&uri, csrf)
+        // Use async stdin to avoid blocking Tokio worker threads.
+        let mut stdin = BufReader::new(tokio::io::stdin());
+        let mut input = String::new();
+        let bytes_read = stdin.read_line(&mut input).await.inspect_err(|e| {
+            tracing::error!(error = %e, "failed to read from stdin");
+        })?;
+
+        // Handle EOF (e.g., Ctrl+D or closed pipe) explicitly.
+        if bytes_read == 0 {
+            tracing::error!("reached EOF while waiting for callback URL from stdin");
+            return Err(Error::ChannelMessenger(
+                "Unexpected EOF while reading from stdin".to_string(),
+            ));
+        }
+
+        let trimmed_input = input.trim();
+        tracing::debug!(
+            input_length = trimmed_input.len(),
+            "received input from user"
+        );
+
+        let uri: Uri = trimmed_input.parse().map_err(|e| {
+            tracing::error!(error = ?e, input = %trimmed_input, "failed to parse input as URI");
+            Error::ChannelMessenger(format!("Invalid URI format: {e:?}"))
+        })?;
+
+        Self::uri_to_auth_code(&uri, &context.csrf)
     }
 }
+
 #[cfg(test)]
 mod tests {
     use test_log::test;
