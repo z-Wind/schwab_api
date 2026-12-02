@@ -391,13 +391,19 @@ mod tests {
 
     #[test]
     fn test_save_token() {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests")
-            .join("schwab")
-            .join("token")
-            .join("normal.json");
+        // Never write to the tracked fixture: `save` truncates the file first, so a
+        // concurrently running `test_load_token` could read it while it is empty.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested").join("token.json");
 
-        Token::save(&Token::default(), &path).unwrap();
+        let token = Token::default();
+        Token::save(&token, &path).unwrap();
+
+        let loaded = Token::load(&path).unwrap();
+        assert_eq!(
+            serde_json::to_value(&loaded).unwrap(),
+            serde_json::to_value(&token).unwrap()
+        );
     }
 
     #[test]

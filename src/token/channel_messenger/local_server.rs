@@ -1,4 +1,4 @@
-use async_channel::Receiver;
+use async_channel::{Receiver, Sender};
 use axum::{
     Router,
     extract::{FromRef, Query, State},
@@ -8,7 +8,12 @@ use axum::{
 use axum_server::{Handle, tls_rustls::RustlsConfig};
 use http::StatusCode;
 use oauth2::CsrfToken;
-use std::{net::SocketAddr, path::Path, result::Result};
+use std::{
+    net::{SocketAddr, TcpListener},
+    path::Path,
+    result::Result,
+    sync::{Mutex, PoisonError},
+};
 use tokio::time::{Duration, timeout};
 use tracing::instrument;
 use url::Url;
@@ -16,11 +21,18 @@ use url::Url;
 use super::{AuthContext, ChannelMessenger};
 use crate::{error::Error, token::auth::AuthRequest};
 
-/// Maximum duration to wait for the OAuth callback before timing out.
-const AUTH_CALLBACK_TIMEOUT: Duration = Duration::from_secs(600);
+/// Default duration to wait for the OAuth callback before timing out.
+///
+/// Logging in may involve two-factor authentication, so this is deliberately generous,
+/// but short enough that a fallback does not leave the user waiting for ages.
+/// Use [`LocalServerMessenger::with_callback_timeout`] to change it.
+const DEFAULT_CALLBACK_TIMEOUT: Duration = Duration::from_mins(5);
 
 /// Graceful shutdown period allowing in-flight HTTP responses to finish flushing.
 const SERVER_SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(10);
+
+/// What the callback handler reports to the waiting messenger.
+type CallbackResult = Result<String, Error>;
 
 /// RAII guard that ensures the local HTTPS server gracefully shuts down
 /// and releases its bound port when dropped (on success, error, or cancellation).
@@ -36,11 +48,16 @@ impl Drop for ServerShutdownGuard {
 #[derive(Debug)]
 pub struct LocalServerMessenger {
     config: RustlsConfig,
+    callback_timeout: Duration,
 
     addr: Option<SocketAddr>,
-    rx: Option<Receiver<String>>,
+    rx: Option<Receiver<CallbackResult>>,
     app_state: Option<AppState>,
     auth_url: Option<Url>,
+
+    /// Bound by `send_auth_message` *before* the browser is opened, so that a port that
+    /// cannot be bound is reported before the user is sent to a login page.
+    listener: Mutex<Option<TcpListener>>,
 }
 
 impl LocalServerMessenger {
@@ -94,11 +111,28 @@ impl LocalServerMessenger {
 
         Ok(Self {
             config,
+            callback_timeout: DEFAULT_CALLBACK_TIMEOUT,
             addr: None,
             rx: None,
             app_state: None,
             auth_url: None,
+            listener: Mutex::new(None),
         })
+    }
+
+    /// Sets how long [`receive_auth_message`](ChannelMessenger::receive_auth_message)
+    /// waits for the browser to be redirected to the local server.
+    #[must_use]
+    pub fn with_callback_timeout(mut self, callback_timeout: Duration) -> Self {
+        self.callback_timeout = callback_timeout;
+        self
+    }
+
+    fn release_listener(&self) {
+        self.listener
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
     }
 }
 
@@ -107,7 +141,11 @@ impl ChannelMessenger for LocalServerMessenger {
     async fn with_context(&mut self, context: AuthContext) -> Result<(), Error> {
         tracing::debug!("configuring local server messenger with auth context");
 
+        // A port left bound by an aborted round must not outlive it.
+        self.release_listener();
+
         // A bounded channel of capacity 1 is sufficient for a single OAuth callback.
+        // A fresh channel per attempt also drops anything left over from an earlier one.
         let (tx, rx) = async_channel::bounded(1);
         let csrf = context.csrf;
         let redirect_uri = context.redirect_url;
@@ -138,18 +176,44 @@ impl ChannelMessenger for LocalServerMessenger {
             })?
             .clone();
 
+        let addr = self.addr.ok_or_else(|| {
+            tracing::error!("socket address not configured; with_context must be called first");
+            Error::ChannelMessenger("No SocketAddr configured".to_string())
+        })?;
+
+        // Headless machines often "open" a browser successfully without anything appearing.
+        if let Some(reason) =
+            unavailable_browser_reason(cfg!(all(unix, not(target_os = "macos"))), |name| {
+                std::env::var_os(name).is_some_and(|v| !v.is_empty())
+            })
+        {
+            tracing::warn!(reason, "browser is not available");
+            return Err(Error::ChannelMessenger(format!(
+                "Cannot open a browser: {reason}"
+            )));
+        }
+
+        // Bind first: if the callback port is unusable there is no point in opening a browser.
+        let listener = bind_listener(addr)?;
+        *self.listener.lock().unwrap_or_else(PoisonError::into_inner) = Some(listener);
+
         tracing::info!("opening browser for user authorization");
 
         // Offload blocking browser launch to Tokio's blocking thread pool.
-        tokio::task::spawn_blocking(move || open::that(auth_url.as_ref()))
+        let opened = tokio::task::spawn_blocking(move || open::that(auth_url.as_ref()))
             .await
             .map_err(|e| {
                 tracing::error!(error = %e, "browser open task panicked or was cancelled");
                 Error::ChannelMessenger(format!("Failed to join browser open task: {e}"))
-            })?
-            .inspect_err(|e| {
-                tracing::error!(error = %e, "failed to open browser");
             })?;
+
+        if let Err(e) = opened {
+            tracing::error!(error = %e, "failed to open browser");
+            self.release_listener();
+            return Err(Error::ChannelMessenger(format!(
+                "Failed to open browser: {e}"
+            )));
+        }
 
         tracing::debug!("browser opened successfully");
         Ok(())
@@ -178,32 +242,43 @@ impl ChannelMessenger for LocalServerMessenger {
             Error::ChannelMessenger("No rx channel configured".to_string())
         })?;
 
-        tracing::debug!(addr = %addr, "binding HTTPS server");
+        // Use the listener bound by `send_auth_message`, or bind now if it was not called.
+        let listener = self
+            .listener
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let listener = match listener {
+            Some(listener) => listener,
+            None => bind_listener(addr)?,
+        };
+
+        let server = axum_server::from_tcp_rustls(listener, self.config.clone()).map_err(|e| {
+            tracing::error!(error = %e, addr = %addr, "failed to start local HTTPS server");
+            Error::ChannelMessenger(format!("Failed to start local HTTPS server on {addr}: {e}"))
+        })?;
 
         let handle = Handle::new();
         let shutdown_guard = ServerShutdownGuard(handle.clone());
 
         let service = app(app_state).into_make_service();
-        let config = self.config.clone();
 
-        let server_task = tokio::spawn(async move {
-            axum_server::bind_rustls(addr, config)
-                .handle(handle)
-                .serve(service)
-                .await
-        });
+        let server_task = tokio::spawn(async move { server.handle(handle).serve(service).await });
         tokio::pin!(server_task);
 
         tracing::info!(addr = %addr, "HTTPS server started, waiting for callback");
 
-        // Race the callback receiver against server failures (e.g., port already in use)
-        // and an overall timeout so bind/startup errors fail immediately.
+        // Race the callback receiver against server failures and an overall timeout.
         let result = tokio::select! {
-            recv_res = timeout(AUTH_CALLBACK_TIMEOUT, rx.recv()) => {
+            recv_res = timeout(self.callback_timeout, rx.recv()) => {
                 match recv_res {
-                    Ok(Ok(code)) => {
+                    Ok(Ok(Ok(code))) => {
                         tracing::info!("authorization code received from callback");
                         Ok(code)
+                    }
+                    Ok(Ok(Err(e))) => {
+                        tracing::warn!(error = %e, "callback was invalid");
+                        Err(e)
                     }
                     Ok(Err(e)) => {
                         tracing::error!(error = ?e, "failed to receive authorization code from channel");
@@ -213,9 +288,10 @@ impl ChannelMessenger for LocalServerMessenger {
                     }
                     Err(_) => {
                         tracing::error!("timed out waiting for OAuth callback");
-                        Err(Error::ChannelMessenger(
-                            "Timed out waiting for authorization callback".to_string(),
-                        ))
+                        Err(Error::ChannelMessenger(format!(
+                            "Timed out after {}s waiting for the authorization callback",
+                            self.callback_timeout.as_secs()
+                        )))
                     }
                 }
             }
@@ -228,7 +304,7 @@ impl ChannelMessenger for LocalServerMessenger {
                         ))
                     }
                     Ok(Err(io_err)) => {
-                        tracing::error!(error = %io_err, addr = %addr, "local HTTPS server failed to bind or serve");
+                        tracing::error!(error = %io_err, addr = %addr, "local HTTPS server failed to serve");
                         Err(Error::ChannelMessenger(format!(
                             "Local HTTPS server error on {addr}: {io_err}"
                         )))
@@ -254,6 +330,39 @@ impl ChannelMessenger for LocalServerMessenger {
     }
 }
 
+/// Binds the callback port. The listener is non-blocking, as `axum_server` requires.
+fn bind_listener(addr: SocketAddr) -> Result<TcpListener, Error> {
+    let listener = TcpListener::bind(addr).map_err(|e| {
+        tracing::error!(error = %e, addr = %addr, "failed to bind callback port");
+        Error::ChannelMessenger(format!("Failed to bind {addr}: {e}"))
+    })?;
+
+    listener.set_nonblocking(true).map_err(|e| {
+        tracing::error!(error = %e, addr = %addr, "failed to make listener non-blocking");
+        Error::ChannelMessenger(format!("Failed to configure listener on {addr}: {e}"))
+    })?;
+
+    Ok(listener)
+}
+
+/// Why a browser cannot be opened on this machine, if that can be told up front.
+///
+/// On Linux and the BSDs a browser needs a display (or an explicit `BROWSER`); without
+/// one `xdg-open` may still exit successfully while nothing ever appears. WSL can open
+/// the Windows browser without `DISPLAY`.
+fn unavailable_browser_reason(
+    needs_display: bool,
+    env_is_set: impl Fn(&str) -> bool,
+) -> Option<&'static str> {
+    const DISPLAY_HINTS: [&str; 4] = ["DISPLAY", "WAYLAND_DISPLAY", "WSL_DISTRO_NAME", "BROWSER"];
+
+    if needs_display && !DISPLAY_HINTS.iter().any(|name| env_is_set(name)) {
+        return Some("no graphical display found (DISPLAY and WAYLAND_DISPLAY are not set)");
+    }
+
+    None
+}
+
 fn app(app_state: AppState) -> Router {
     Router::new()
         .route("/", get(get_code))
@@ -263,35 +372,37 @@ fn app(app_state: AppState) -> Router {
 #[derive(Debug, Clone, FromRef)]
 struct AppState {
     csrf: CsrfToken,
-    tx: async_channel::Sender<String>,
+    tx: Sender<CallbackResult>,
 }
 
-#[instrument(skip(csrf, tx), fields(csrf_valid = tracing::field::Empty))]
+#[instrument(skip_all)]
 async fn get_code(
     Query(query): Query<AuthRequest>,
     State(csrf): State<CsrfToken>,
-    State(tx): State<async_channel::Sender<String>>,
+    State(tx): State<Sender<CallbackResult>>,
 ) -> Response {
     tracing::debug!("received OAuth callback request");
 
-    if &query.state != csrf.secret() {
-        tracing::warn!("CSRF token validation failed; potential security attack or stale request");
-        tracing::Span::current().record("csrf_valid", false);
-        return (
-            StatusCode::FORBIDDEN,
-            Html("<h1>Authentication Failed</h1><p>Security validation failed. Please restart the authentication process.</p>")
-        ).into_response();
-    }
+    let code = match query.into_code(&csrf) {
+        Ok(code) => code,
+        Err(e) => {
+            // Report it right away so the caller can fall back instead of waiting for the timeout.
+            tracing::warn!(error = %e, "invalid OAuth callback");
+            let _ = tx.try_send(Err(e));
+            return (
+                StatusCode::BAD_REQUEST,
+                Html(
+                    "<h1>Authentication Failed</h1><p>The callback was not valid. \
+                     Please go back to the terminal for further instructions.</p>",
+                ),
+            )
+                .into_response();
+        }
+    };
 
-    tracing::Span::current().record("csrf_valid", true);
-    tracing::info!("CSRF token validated successfully");
+    tracing::debug!(code_length = code.len(), "received authorization code");
 
-    tracing::debug!(
-        code_length = query.code.len(),
-        "received authorization code"
-    );
-
-    match timeout(Duration::from_secs(5), tx.send(query.code.clone())).await {
+    match timeout(Duration::from_secs(5), tx.send(Ok(code))).await {
         Ok(Ok(())) => {
             tracing::info!("authorization code sent successfully");
         }
@@ -366,8 +477,32 @@ mod tests {
 
     use super::*;
 
-    fn config(csrf: CsrfToken, tx: async_channel::Sender<String>) -> AppState {
+    fn config(csrf: CsrfToken, tx: Sender<CallbackResult>) -> AppState {
         AppState { csrf, tx }
+    }
+
+    fn free_port() -> u16 {
+        TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    async fn callback(query: &str, csrf: CsrfToken) -> (StatusCode, Receiver<CallbackResult>) {
+        let (tx, rx) = async_channel::unbounded();
+
+        let uri = Uri::builder()
+            .path_and_query(format!("/?{query}"))
+            .build()
+            .unwrap();
+
+        let response = app(config(csrf, tx))
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+
+        (response.status(), rx)
     }
 
     #[test]
@@ -407,6 +542,36 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_unavailable_browser_reason() {
+        let none_set = |_: &str| false;
+        let only = |wanted: &'static str| move |name: &str| name == wanted;
+
+        // No display on a platform that needs one.
+        assert!(unavailable_browser_reason(true, none_set).is_some());
+
+        // Any of the hints is enough.
+        for hint in ["DISPLAY", "WAYLAND_DISPLAY", "WSL_DISTRO_NAME", "BROWSER"] {
+            assert_eq!(unavailable_browser_reason(true, only(hint)), None);
+        }
+
+        // macOS and Windows never need a display.
+        assert_eq!(unavailable_browser_reason(false, none_set), None);
+    }
+
+    #[test]
+    fn test_bind_listener_reports_port_in_use() {
+        let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = occupied.local_addr().unwrap();
+
+        let err = bind_listener(addr).unwrap_err();
+        assert!(matches!(err, Error::ChannelMessenger(m) if m.contains("Failed to bind")));
+
+        // A free port binds fine.
+        drop(occupied);
+        assert!(bind_listener(addr).is_ok());
+    }
+
     #[test(tokio::test)]
     async fn test_router() {
         let (tx, rx) = async_channel::unbounded();
@@ -438,7 +603,107 @@ mod tests {
         </html>
         "
         );
-        assert_eq!(rx.recv().await.unwrap(), "code");
+        assert_eq!(rx.recv().await.unwrap().unwrap(), "code");
+    }
+
+    #[test(tokio::test)]
+    async fn test_router_reports_abnormal_callbacks_immediately() {
+        let csrf = CsrfToken::new("expected".to_string());
+
+        for query in [
+            "code=code&state=wrong",              // CSRF mismatch
+            "code=code",                          // missing state
+            "state=expected",                     // missing code
+            "code=&state=expected",               // empty code
+            "error=access_denied&state=expected", // user pressed "Deny"
+            "",                                   // not a callback at all
+        ] {
+            let (status, rx) = callback(query, csrf.clone()).await;
+
+            assert_eq!(status, StatusCode::BAD_REQUEST, "query: {query:?}");
+            assert!(
+                matches!(rx.try_recv(), Ok(Err(Error::Token(_)))),
+                "query: {query:?}"
+            );
+        }
+    }
+
+    #[test(tokio::test)]
+    async fn test_receive_returns_abnormal_callback_without_waiting() {
+        let certs_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/certs");
+        let mut messenger = LocalServerMessenger::new(&certs_dir).await.unwrap();
+
+        messenger
+            .with_context(AuthContext {
+                auth_url: "https://127.0.0.1:8081".parse().unwrap(),
+                csrf: CsrfToken::new("CSRF".to_string()),
+                redirect_url: format!("https://127.0.0.1:{}", free_port())
+                    .parse()
+                    .unwrap(),
+            })
+            .await
+            .unwrap();
+
+        messenger
+            .app_state
+            .as_ref()
+            .unwrap()
+            .tx
+            .try_send(Err(Error::Token("access_denied".to_string())))
+            .unwrap();
+
+        let err = timeout(Duration::from_secs(5), messenger.receive_auth_message())
+            .await
+            .expect("must not wait for the callback timeout")
+            .unwrap_err();
+        assert!(matches!(err, Error::Token(m) if m == "access_denied"));
+    }
+
+    #[test(tokio::test)]
+    async fn test_receive_times_out() {
+        let certs_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/certs");
+        let mut messenger = LocalServerMessenger::new(&certs_dir)
+            .await
+            .unwrap()
+            .with_callback_timeout(Duration::from_millis(200));
+
+        messenger
+            .with_context(AuthContext {
+                auth_url: "https://127.0.0.1:8081".parse().unwrap(),
+                csrf: CsrfToken::new("CSRF".to_string()),
+                redirect_url: format!("https://127.0.0.1:{}", free_port())
+                    .parse()
+                    .unwrap(),
+            })
+            .await
+            .unwrap();
+
+        let err = messenger.receive_auth_message().await.unwrap_err();
+        assert!(matches!(err, Error::ChannelMessenger(m) if m.contains("Timed out")));
+    }
+
+    #[test(tokio::test)]
+    async fn test_with_context_releases_a_leftover_listener() {
+        let certs_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/certs");
+        let mut messenger = LocalServerMessenger::new(&certs_dir).await.unwrap();
+
+        let listener = bind_listener(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let addr = listener.local_addr().unwrap();
+        *messenger.listener.lock().unwrap() = Some(listener);
+
+        messenger
+            .with_context(AuthContext {
+                auth_url: "https://127.0.0.1:8081".parse().unwrap(),
+                csrf: CsrfToken::new("CSRF".to_string()),
+                redirect_url: format!("https://127.0.0.1:{}", addr.port())
+                    .parse()
+                    .unwrap(),
+            })
+            .await
+            .unwrap();
+
+        assert!(messenger.listener.lock().unwrap().is_none());
+        assert!(bind_listener(addr).is_ok(), "the port must be free again");
     }
 
     #[test(tokio::test)]
