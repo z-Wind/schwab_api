@@ -6,7 +6,7 @@ use oauth2::{
 use oauth2_reqwest::ReqwestClient;
 use reqwest::Client;
 use serde::Deserialize;
-use std::{path::Path, sync::LazyLock};
+use std::{path::Path, sync::LazyLock, time::Duration};
 use tokio::sync::Mutex;
 use tracing::instrument;
 use url::Url;
@@ -32,13 +32,34 @@ pub(super) struct AuthRequest {
     error_description: Option<String>,
 }
 
+/// Makes text that came from a callback URL safe to log and to print on a terminal:
+/// no control characters (escape sequences, newlines) and a bounded length.
+fn sanitize(text: &str) -> String {
+    const MAX_CHARS: usize = 200;
+
+    text.chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_CHARS)
+        .collect()
+}
+
 impl AuthRequest {
+    /// Whether the request carries any OAuth callback parameter at all.
+    ///
+    /// Anything else (a port scanner, a health check, another local program) is not a
+    /// callback and must not abort a login that is still in progress.
+    pub(super) fn is_callback(&self) -> bool {
+        self.code.is_some() || self.state.is_some() || self.error.is_some()
+    }
+
     /// Validates the callback and returns the authorization code.
     ///
-    /// The code itself is never written to the error message or to the logs.
+    /// The code itself is never written to the error message or to the logs. The error
+    /// text comes from the URL, which anybody can craft, so it is sanitized.
     pub(super) fn into_code(self, csrf: &CsrfToken) -> Result<String, Error> {
         if let Some(error) = self.error {
-            let description = self.error_description.unwrap_or_default();
+            let error = sanitize(&error);
+            let description = sanitize(&self.error_description.unwrap_or_default());
             return Err(Error::Token(format!(
                 "authorization server returned error `{error}` {description}"
             )));
@@ -58,24 +79,62 @@ impl AuthRequest {
     }
 }
 
-/// The authorization server refused the code itself (expired, already used, malformed),
-/// so logging in again can help. Bad client credentials or network failures cannot be
-/// fixed by logging in again and must not trigger a fallback.
+/// The authorization server answered, but refused the code (expired, already used,
+/// malformed), so logging in again can help.
+///
+/// Schwab does not always answer with a standard OAuth error response. A bad code can come
+/// back as a body the oauth2 crate cannot parse (`Parse`) or as an empty one (`Other`), so
+/// those count as rejected too. Only the cases where logging in again cannot help are
+/// excluded: no answer at all (network failure) and explicitly bad client credentials.
 fn is_code_rejected(err: &RequestTokenError) -> bool {
     match err {
+        oauth2::RequestTokenError::Request(_) => false,
         oauth2::RequestTokenError::ServerResponse(resp) => !matches!(
             resp.error(),
             BasicErrorResponseType::InvalidClient | BasicErrorResponseType::UnauthorizedClient
         ),
-        _ => false,
+        _ => true,
     }
 }
+
+/// A readable description of a failed token request.
+///
+/// "Failed to parse server response" alone says nothing, so when the server answered with
+/// something that is not a standard OAuth error, a short sanitized piece of its answer is
+/// added. It is left out when it could hold credentials.
+fn describe(err: &RequestTokenError) -> String {
+    if let oauth2::RequestTokenError::Parse(_, body) = err {
+        let text = String::from_utf8_lossy(body);
+        let may_hold_credentials = ["access_token", "refresh_token", "id_token"]
+            .iter()
+            .any(|key| text.contains(key));
+
+        if !may_hold_credentials && !text.trim().is_empty() {
+            return format!("{err}; server response: {}", sanitize(&text));
+        }
+    }
+
+    err.to_string()
+}
+
+/// The request never got an answer (no connection, DNS failure, timeout, ...).
+///
+/// Logging in again cannot fix that, so it must not start an interactive login.
+pub(super) fn is_network_error(err: &RequestTokenError) -> bool {
+    matches!(err, oauth2::RequestTokenError::Request(_))
+}
+
+/// How long to wait when checking that the authorization server can be reached.
+const REACHABILITY_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug)]
 pub(super) struct Authorizer<CM: ChannelMessenger> {
     oauth2_client:
         BasicClient<EndpointSet, EndpointNotSet, EndpointNotSet, EndpointNotSet, EndpointSet>,
     async_client: ReqwestClient,
+    /// Used for the reachability check before a login is started.
+    http: Client,
+    token_endpoint: Url,
     /// Held for the whole of an authorization round: rounds never overlap, and every
     /// round installs a fresh [`AuthContext`] (new CSRF state) through `&mut`.
     messenger: Mutex<CM>,
@@ -98,6 +157,30 @@ impl<CM: ChannelMessenger> Authorizer<CM> {
             TokenUrl::new(SCHWAB_TOKEN_URL.to_string()).expect("Invalid SCHWAB_TOKEN_URL")
         });
 
+        Self::with_endpoints(
+            app_key,
+            secret,
+            redirect_url,
+            async_client,
+            messenger,
+            AUTH_URL.clone(),
+            TOKEN_URL.clone(),
+        )
+        .await
+    }
+
+    /// Like [`new`](Self::new), with explicit OAuth endpoints (the tests point them at a
+    /// mock server).
+    #[instrument(skip_all, fields(redirect_url = %redirect_url))]
+    pub(super) async fn with_endpoints(
+        app_key: String,
+        secret: String,
+        redirect_url: String,
+        async_client: Client,
+        messenger: CM,
+        auth_url: AuthUrl,
+        token_url: TokenUrl,
+    ) -> Result<Self, Error> {
         let redirect_url = RedirectUrl::new(redirect_url).map_err(|e| {
             tracing::error!(error = %e, "invalid redirect URL provided");
             Error::Config(format!("Invalid redirect URL: {e}"))
@@ -105,16 +188,20 @@ impl<CM: ChannelMessenger> Authorizer<CM> {
 
         let redirect_url_raw = redirect_url.url().clone();
 
+        let token_endpoint = token_url.url().clone();
         let oauth2_client = BasicClient::new(ClientId::new(app_key))
             .set_client_secret(ClientSecret::new(secret))
-            .set_auth_uri(AUTH_URL.clone())
-            .set_token_uri(TOKEN_URL.clone())
+            .set_auth_uri(auth_url)
+            .set_token_uri(token_url)
             .set_redirect_uri(redirect_url);
 
+        let http = async_client.clone();
         let async_client = ReqwestClient::from(async_client);
         let mut auth = Authorizer {
             oauth2_client,
             async_client,
+            http,
+            token_endpoint,
             messenger: Mutex::new(messenger),
             redirect_url: redirect_url_raw,
         };
@@ -135,8 +222,43 @@ impl<CM: ChannelMessenger> Authorizer<CM> {
         Ok(auth)
     }
 
+    /// Fails early, before the user is sent to a login page, when this machine cannot reach
+    /// the authorization server: they could log in, but the code could never be exchanged.
+    ///
+    /// Any HTTP response proves the server is reachable, whatever its status.
+    async fn ensure_reachable(&self) -> Result<(), Error> {
+        match self
+            .http
+            .get(self.token_endpoint.clone())
+            .timeout(REACHABILITY_TIMEOUT)
+            .send()
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(e) if e.is_connect() || e.is_timeout() => {
+                let host = self.token_endpoint.host_str().unwrap_or_default();
+                tracing::error!(error = %e, host, "authorization server is not reachable");
+                Err(Error::Token(format!(
+                    "cannot reach {host} ({e}); no login was started, check the network connection"
+                )))
+            }
+            // Anything else is reported with more detail by the token exchange itself.
+            Err(e) => {
+                tracing::debug!(error = %e, "reachability check failed in an unexpected way");
+                Ok(())
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) async fn messenger(&self) -> tokio::sync::MutexGuard<'_, CM> {
+        self.messenger.lock().await
+    }
+
     #[instrument(skip(self))]
     async fn authorize(&self) -> Result<Token, Error> {
+        self.ensure_reachable().await?;
+
         let mut messenger = self.messenger.lock().await;
 
         // A new attempt always gets a new CSRF state and a new authorization URL.
@@ -162,18 +284,20 @@ impl<CM: ChannelMessenger> Authorizer<CM> {
             {
                 Ok(token_result) => break token_result,
                 Err(e) if is_code_rejected(&e) => {
-                    tracing::warn!(error = %e, "authorization code was rejected");
+                    let reason = describe(&e);
+                    tracing::warn!(error = %reason, "authorization code was rejected");
                     if messenger.fallback(self.create_auth_context()).await? {
                         messenger.notify_fallback(&format!(
-                            "the authorization server rejected the authorization code ({e})"
+                            "the authorization server rejected the authorization code ({reason})"
                         ));
                         continue;
                     }
-                    return Err(Error::Token(e.to_string()));
+                    return Err(Error::Token(reason));
                 }
                 Err(e) => {
-                    tracing::error!(error = %e, "token exchange failed");
-                    return Err(Error::Token(e.to_string()));
+                    let reason = describe(&e);
+                    tracing::error!(error = %reason, "token exchange failed");
+                    return Err(Error::Token(reason));
                 }
             }
         };
@@ -376,22 +500,63 @@ mod tests {
         tracing::debug!(?access_token);
     }
 
-    #[test(tokio::test)]
-    async fn test_every_authorization_round_uses_a_new_csrf_state() {
-        let messenger = MockMessenger::default();
-        // Both rounds stop at the receive step, so no network access is needed.
-        messenger.push_receive(Err("stop 1"));
-        messenger.push_receive(Err("stop 2"));
+    const TOKEN_JSON: &str = r#"{"access_token":"ACCESS","token_type":"Bearer","expires_in":1800,"refresh_token":"REFRESH"}"#;
 
-        let auth = Authorizer::new(
-            "CLIENTID".to_string(),
+    /// An authorizer whose OAuth endpoints point at a mock server.
+    async fn authorizer_for<CM: ChannelMessenger>(
+        server_url: &str,
+        messenger: CM,
+    ) -> Authorizer<CM> {
+        Authorizer::with_endpoints(
+            "KEY".to_string(),
             "SECRET".to_string(),
             "https://127.0.0.1:8080".to_string(),
             Client::new(),
             messenger,
+            AuthUrl::new(format!("{server_url}/authorize")).unwrap(),
+            TokenUrl::new(format!("{server_url}/token")).unwrap(),
         )
         .await
-        .unwrap();
+        .unwrap()
+    }
+
+    /// A URL nothing is listening on.
+    fn closed_port_url() -> String {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        format!("http://127.0.0.1:{port}")
+    }
+
+    /// Expects exactly one authorization-code exchange with `code`.
+    async fn mock_exchange(
+        server: &mut mockito::ServerGuard,
+        code: &str,
+        status: usize,
+        body: &str,
+    ) -> mockito::Mock {
+        server
+            .mock("POST", "/token")
+            .match_body(mockito::Matcher::UrlEncoded("code".into(), code.into()))
+            .with_status(status)
+            .with_header("content-type", "application/json")
+            .with_body(body)
+            .expect(1)
+            .create_async()
+            .await
+    }
+
+    #[test(tokio::test)]
+    async fn test_every_authorization_round_uses_a_new_csrf_state() {
+        // Both rounds stop at the receive step, so nothing is exchanged. The reachability
+        // check gets an HTTP answer (any status will do) from the mock server.
+        let server = mockito::Server::new_async().await;
+        let messenger = MockMessenger::default();
+        messenger.push_receive(Err("stop 1"));
+        messenger.push_receive(Err("stop 2"));
+        let auth = authorizer_for(&server.url(), messenger).await;
 
         assert!(auth.authorize().await.is_err());
         assert!(auth.authorize().await.is_err());
@@ -403,6 +568,187 @@ mod tests {
         assert_ne!(csrfs[0], csrfs[1]);
         assert_ne!(csrfs[1], csrfs[2]);
         assert_ne!(csrfs[0], csrfs[2]);
+    }
+
+    #[test(tokio::test)]
+    async fn test_authorize_exchanges_the_code() {
+        let mut server = mockito::Server::new_async().await;
+        let exchange = mock_exchange(&mut server, "good", 200, TOKEN_JSON).await;
+
+        let messenger = MockMessenger::default();
+        messenger.push_receive(Ok("good"));
+        let auth = authorizer_for(&server.url(), messenger).await;
+
+        let token = auth.authorize().await.unwrap();
+
+        assert_eq!(token.access, "ACCESS");
+        assert_eq!(token.refresh, "REFRESH");
+        exchange.assert_async().await;
+    }
+
+    #[test(tokio::test)]
+    async fn test_authorize_falls_back_when_the_code_is_rejected() {
+        let mut server = mockito::Server::new_async().await;
+        let rejected = mock_exchange(&mut server, "bad", 400, r#"{"error":"invalid_grant"}"#).await;
+        let accepted = mock_exchange(&mut server, "good", 200, TOKEN_JSON).await;
+
+        let default = MockMessenger::default();
+        default.push_receive(Ok("bad"));
+        let other = MockMessenger::default();
+        other.push_receive(Ok("good"));
+        let auth = authorizer_for(&server.url(), CompoundMessenger::new(default, other)).await;
+
+        let token = auth.authorize().await.unwrap();
+
+        assert_eq!(token.access, "ACCESS");
+        rejected.assert_async().await;
+        accepted.assert_async().await;
+
+        let guard = auth.messenger.lock().await;
+        let (default, other) = guard.messengers();
+        assert_eq!(default.sends(), 1);
+        assert_eq!(
+            other.sends(),
+            1,
+            "the user is shown the manual instructions"
+        );
+        let notices = other.notices();
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].contains("rejected"), "{notices:?}");
+
+        // The retry uses a new CSRF state as well: initial check, first attempt, retry.
+        for csrfs in [default.csrfs(), other.csrfs()] {
+            let mut unique = csrfs.clone();
+            unique.sort();
+            unique.dedup();
+            assert_eq!(csrfs.len(), 3);
+            assert_eq!(unique.len(), 3, "{csrfs:?}");
+        }
+    }
+
+    #[test(tokio::test)]
+    async fn test_authorize_does_not_fall_back_on_invalid_client() {
+        let mut server = mockito::Server::new_async().await;
+        let exchange =
+            mock_exchange(&mut server, "code", 401, r#"{"error":"invalid_client"}"#).await;
+
+        let default = MockMessenger::default();
+        default.push_receive(Ok("code"));
+        let auth = authorizer_for(
+            &server.url(),
+            CompoundMessenger::new(default, MockMessenger::default()),
+        )
+        .await;
+
+        let err = auth.authorize().await.unwrap_err();
+
+        // Wrong app key or secret: logging in again would not help.
+        assert!(matches!(err, Error::Token(_)));
+        exchange.assert_async().await;
+        let guard = auth.messenger.lock().await;
+        let (_, other) = guard.messengers();
+        assert_eq!(other.sends(), 0);
+        assert_eq!(other.receives(), 0);
+    }
+
+    #[test(tokio::test)]
+    async fn test_authorize_does_not_start_a_login_when_the_server_is_unreachable() {
+        let auth = authorizer_for(&closed_port_url(), MockMessenger::default()).await;
+
+        let err = auth.authorize().await.unwrap_err();
+
+        assert!(
+            matches!(&err, Error::Token(m) if m.contains("cannot reach")),
+            "{err}"
+        );
+        let messenger = auth.messenger.lock().await;
+        assert_eq!(messenger.sends(), 0, "the user must not be sent to log in");
+        assert_eq!(messenger.receives(), 0);
+    }
+
+    /// Runs an authorization in which the first code is answered with `status` / `body` and the
+    /// second one is accepted. Returns what the user was told about the switch.
+    async fn notices_after_rejected_code(status: usize, body: &str) -> Vec<String> {
+        let mut server = mockito::Server::new_async().await;
+        let rejected = mock_exchange(&mut server, "bad", status, body).await;
+        let accepted = mock_exchange(&mut server, "good", 200, TOKEN_JSON).await;
+
+        let default = MockMessenger::default();
+        default.push_receive(Ok("bad"));
+        let other = MockMessenger::default();
+        other.push_receive(Ok("good"));
+        let auth = authorizer_for(&server.url(), CompoundMessenger::new(default, other)).await;
+
+        let token = auth.authorize().await.expect("must fall back and succeed");
+
+        assert_eq!(token.access, "ACCESS");
+        rejected.assert_async().await;
+        accepted.assert_async().await;
+        let guard = auth.messenger.lock().await;
+        guard.messengers().1.notices()
+    }
+
+    #[test(tokio::test)]
+    async fn test_authorize_falls_back_when_the_error_response_is_not_standard_oauth() {
+        // Schwab answers a bad code with something that is not an OAuth error response, which
+        // the oauth2 crate reports as a parse error ("Failed to parse server response").
+        let notices =
+            notices_after_rejected_code(400, "<html>Bad Request from the gateway</html>").await;
+
+        assert_eq!(notices.len(), 1);
+        assert!(
+            notices[0].contains("Bad Request from the gateway"),
+            "the user should see what the server said: {notices:?}"
+        );
+    }
+
+    #[test(tokio::test)]
+    async fn test_authorize_falls_back_when_the_error_response_is_empty() {
+        let notices = notices_after_rejected_code(400, "").await;
+
+        assert_eq!(notices.len(), 1);
+    }
+
+    #[test(tokio::test)]
+    async fn test_a_response_that_may_hold_tokens_is_never_shown() {
+        let notices =
+            notices_after_rejected_code(400, r#"{"access_token":"SECRET-VALUE","token_type":123}"#)
+                .await;
+
+        assert_eq!(notices.len(), 1);
+        assert!(!notices[0].contains("SECRET-VALUE"), "{notices:?}");
+    }
+
+    #[test]
+    fn test_is_callback() {
+        let request = |code: Option<&str>, state: Option<&str>, error: Option<&str>| AuthRequest {
+            code: code.map(str::to_owned),
+            state: state.map(str::to_owned),
+            error: error.map(str::to_owned),
+            error_description: None,
+        };
+
+        assert!(!request(None, None, None).is_callback());
+        assert!(request(Some("c"), None, None).is_callback());
+        assert!(request(None, Some("s"), None).is_callback());
+        assert!(request(None, None, Some("access_denied")).is_callback());
+    }
+
+    #[test]
+    fn test_callback_error_text_is_sanitized() {
+        let csrf = CsrfToken::new("s".to_string());
+        let request = AuthRequest {
+            code: None,
+            state: Some("s".to_string()),
+            error: Some("\u{1b}[31mevil\u{7}".to_string()),
+            error_description: Some(format!("line1\nline2{}", "x".repeat(500))),
+        };
+
+        let message = request.into_code(&csrf).unwrap_err().to_string();
+
+        assert!(!message.chars().any(char::is_control), "{message:?}");
+        assert!(message.len() < 400, "the text must be bounded");
+        assert!(message.contains("evil"));
     }
 
     #[test]
@@ -427,9 +773,9 @@ mod tests {
             BasicErrorResponseType::UnauthorizedClient
         )));
 
-        // Not a response from the server at all (network failures, ...).
-        assert!(!is_code_rejected(&RequestTokenError::Other(
-            "boom".to_string()
+        // The server answered with something unexpected (an empty or non-OAuth error body).
+        assert!(is_code_rejected(&RequestTokenError::Other(
+            "Server returned empty error response".to_string()
         )));
     }
 

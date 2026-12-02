@@ -57,6 +57,11 @@ impl<CM0: ChannelMessenger, CM1: ChannelMessenger> CompoundMessenger<CM0, CM1> {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn messengers(&self) -> (&CM0, &CM1) {
+        (&self.default, &self.other)
+    }
+
     fn current(&self) -> ActiveMessenger {
         ActiveMessenger::from_u8(self.select.load(Ordering::Acquire))
     }

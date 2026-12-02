@@ -383,6 +383,17 @@ async fn get_code(
 ) -> Response {
     tracing::debug!("received OAuth callback request");
 
+    // Not an OAuth callback at all (port scanner, health check, other local program):
+    // answer it, but keep waiting for the real callback.
+    if !query.is_callback() {
+        tracing::debug!("ignoring a request that is not an OAuth callback");
+        return (
+            StatusCode::BAD_REQUEST,
+            Html("<h1>Not an authorization callback</h1>"),
+        )
+            .into_response();
+    }
+
     let code = match query.into_code(&csrf) {
         Ok(code) => code,
         Err(e) => {
@@ -616,7 +627,6 @@ mod tests {
             "state=expected",                     // missing code
             "code=&state=expected",               // empty code
             "error=access_denied&state=expected", // user pressed "Deny"
-            "",                                   // not a callback at all
         ] {
             let (status, rx) = callback(query, csrf.clone()).await;
 
@@ -704,6 +714,98 @@ mod tests {
 
         assert!(messenger.listener.lock().unwrap().is_none());
         assert!(bind_listener(addr).is_ok(), "the port must be free again");
+    }
+
+    #[test(tokio::test)]
+    async fn test_router_ignores_requests_that_are_not_callbacks() {
+        let csrf = CsrfToken::new("expected".to_string());
+
+        for query in ["", "foo=bar", "favicon=1"] {
+            let (status, rx) = callback(query, csrf.clone()).await;
+
+            assert_eq!(status, StatusCode::BAD_REQUEST, "query: {query:?}");
+            assert!(rx.try_recv().is_err(), "nothing may be reported: {query:?}");
+        }
+    }
+
+    /// Requests `/?{query}` over real TLS, retrying while the server is still starting up.
+    async fn https_get(port: u16, query: &str) -> StatusCode {
+        let client = reqwest::Client::builder()
+            .danger_accept_invalid_certs(true)
+            .build()
+            .unwrap();
+        let url = format!("https://127.0.0.1:{port}/?{query}");
+
+        for _ in 0..100 {
+            match client.get(&url).send().await {
+                Ok(response) => return response.status(),
+                Err(e) if e.is_connect() => tokio::time::sleep(Duration::from_millis(50)).await,
+                Err(e) => panic!("request failed: {e}"),
+            }
+        }
+        panic!("the local server never came up");
+    }
+
+    async fn messenger_for(port: u16) -> LocalServerMessenger {
+        let certs_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/certs");
+        let mut messenger = LocalServerMessenger::new(&certs_dir).await.unwrap();
+
+        messenger
+            .with_context(AuthContext {
+                auth_url: "https://127.0.0.1:8081".parse().unwrap(),
+                csrf: CsrfToken::new("CSRF".to_string()),
+                redirect_url: format!("https://127.0.0.1:{port}").parse().unwrap(),
+            })
+            .await
+            .unwrap();
+
+        messenger
+    }
+
+    #[test(tokio::test)]
+    async fn test_receive_over_real_https() {
+        let port = free_port();
+        let messenger = messenger_for(port).await;
+
+        let client_side = async {
+            // A stray request first: it is answered but must not end the wait.
+            let probe = https_get(port, "").await;
+            let callback = https_get(port, "code=abc&state=CSRF").await;
+            (probe, callback)
+        };
+        let (received, (probe, callback)) = tokio::join!(
+            timeout(Duration::from_secs(30), messenger.receive_auth_message()),
+            client_side
+        );
+
+        assert_eq!(probe, StatusCode::BAD_REQUEST);
+        assert_eq!(callback, StatusCode::OK);
+        assert_eq!(received.expect("timed out").unwrap(), "abc");
+        assert!(
+            bind_listener(SocketAddr::from(([127, 0, 0, 1], port))).is_ok(),
+            "the port must be released once the code was received"
+        );
+    }
+
+    #[test(tokio::test)]
+    async fn test_receive_over_real_https_reports_an_abnormal_callback() {
+        let port = free_port();
+        let messenger = messenger_for(port).await;
+
+        let (received, status) = tokio::join!(
+            timeout(Duration::from_secs(30), messenger.receive_auth_message()),
+            https_get(port, "error=access_denied&state=CSRF")
+        );
+
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let err = received
+            .expect("must not wait for the timeout")
+            .unwrap_err();
+        assert!(matches!(err, Error::Token(m) if m.contains("access_denied")));
+        assert!(
+            bind_listener(SocketAddr::from(([127, 0, 0, 1], port))).is_ok(),
+            "the port must be released after a failure too"
+        );
     }
 
     #[test(tokio::test)]
