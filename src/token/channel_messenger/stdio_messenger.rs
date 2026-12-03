@@ -3,32 +3,34 @@
 use axum::extract::Query;
 use http::Uri;
 use oauth2::CsrfToken;
-use std::sync::{Mutex, PoisonError};
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader, stdin, stdout,
 };
-use tracing::instrument;
 
-use super::{AuthContext, ChannelMessenger};
+use super::{AuthContext, Authorization, ChannelMessenger, LoginError, Rejection};
 use crate::error::Error;
-use crate::token::auth::AuthRequest;
+use crate::token::callback::AuthRequest;
 
 /// How many times the user may paste a wrong URL before giving up.
 const MAX_ATTEMPTS: usize = 3;
 
+/// How many times a login is started over when the authorization server rejects the code.
+const MAX_LOGINS: usize = 3;
+
 const PROMPT: &str = "Redirect URL> ";
 
-#[derive(Debug, Default)]
-pub struct StdioMessenger {
-    context: Option<AuthContext>,
-    /// Why this messenger is used as a fallback; shown once with the instructions.
-    notice: Mutex<Option<String>>,
-}
+/// Takes the user through the login by hand: it prints a link, and the user pastes the
+/// address their browser was redirected to.
+///
+/// Works with a browser on another device, which makes it the natural fallback for the
+/// local server.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct StdioMessenger;
 
 impl StdioMessenger {
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self
     }
 
     /// Extracts the authorization code from a pasted callback address.
@@ -100,29 +102,12 @@ impl StdioMessenger {
     }
 }
 
-impl ChannelMessenger for StdioMessenger {
-    #[instrument(skip(self, context), fields(redirect_url = %context.redirect_url))]
-    async fn with_context(&mut self, context: AuthContext) -> Result<(), Error> {
-        self.context = Some(context);
-        tracing::debug!("stdio messenger configured");
-        Ok(())
-    }
-
-    #[instrument(skip(self))]
-    async fn send_auth_message(&self) -> Result<(), Error> {
-        let context = self.context.as_ref().ok_or_else(|| {
-            let err = "missing context for authentication";
-            tracing::error!(reason = %err);
-            Error::ChannelMessenger(err.to_string())
-        })?;
-
-        let auth_url = context.auth_url.clone();
-
-        let notice = self
+impl StdioMessenger {
+    /// What the user is shown before the prompt.
+    fn instructions(context: &AuthContext) -> String {
+        let notice = context
             .notice
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
+            .as_ref()
             .map(|reason| {
                 format!(
                     "\nAutomatic login could not be completed: {reason}\n\
@@ -130,8 +115,9 @@ impl ChannelMessenger for StdioMessenger {
                 )
             })
             .unwrap_or_default();
+        let auth_url = &context.auth_url;
 
-        let message = format!(
+        format!(
             r#"{notice}
 **************************************************************
 
@@ -161,52 +147,72 @@ Please follow these instructions exactly:
 **************************************************************
 
 "#
-        );
-
-        // The tracing event goes before anything the user has to react to.
-        tracing::info!(
-            url_len = %auth_url.as_str().len(),
-            "displaying authentication instructions"
-        );
-
-        // Use async stdout and flush immediately so the text is visible right away.
-        let mut stdout = stdout();
-        stdout
-            .write_all(message.as_bytes())
-            .await
-            .inspect_err(|e| {
-                tracing::error!(error = %e, "failed to write instructions to stdout");
-            })?;
-        stdout.flush().await.inspect_err(|e| {
-            tracing::error!(error = %e, "failed to flush stdout");
-        })?;
-
-        Ok(())
+        )
     }
 
-    // No `#[instrument]` here: span events could print between the prompt and the read.
-    async fn receive_auth_message(&self) -> Result<String, Error> {
-        let context = self.context.as_ref().ok_or_else(|| {
-            tracing::error!("context not configured; with_context must be called first");
-            Error::ChannelMessenger("No context configured".to_string())
-        })?;
+    /// One login over any reader and writer.
+    ///
+    /// Each round shows a new link (a rejected code is spent, and so is its CSRF state) and
+    /// asks for the address the browser ended up at.
+    ///
+    /// Nothing here is instrumented: a tracing event between the instructions and the read
+    /// could scroll the prompt away.
+    async fn login_with<R, W, A>(
+        reader: &mut R,
+        writer: &mut W,
+        auth: &A,
+    ) -> Result<A::Output, LoginError>
+    where
+        R: AsyncBufRead + Unpin + Send,
+        W: AsyncWrite + Unpin + Send,
+        A: Authorization,
+    {
+        for round in 1..=MAX_LOGINS {
+            let context = auth.new_context();
 
-        // Must come before the prompt.
-        tracing::debug!("waiting for user to paste callback URL");
+            // The tracing events go before anything the user has to react to.
+            tracing::info!(
+                url_len = %context.auth_url.as_str().len(),
+                "displaying authentication instructions"
+            );
+            tracing::debug!("waiting for user to paste callback URL");
 
-        // Use async stdin to avoid blocking Tokio worker threads.
-        let mut reader = BufReader::new(stdin());
-        let mut writer = stdout();
+            writer
+                .write_all(Self::instructions(&context).as_bytes())
+                .await
+                .map_err(Error::from)?;
 
-        Self::prompt_for_code(&mut reader, &mut writer, &context.csrf)
-            .await
-            .inspect_err(|e| {
-                tracing::error!(error = %e, "failed to obtain the callback URL from stdin");
-            })
+            let code = Self::prompt_for_code(reader, writer, &context.csrf)
+                .await
+                .inspect_err(|e| {
+                    tracing::error!(error = %e, "failed to obtain the callback URL from stdin");
+                })?;
+
+            match auth.exchange(code).await {
+                Ok(output) => return Ok(output),
+                Err(Rejection::Rejected(reason)) if round < MAX_LOGINS => {
+                    let message = format!(
+                        "\nThe authorization server did not accept that login: {reason}\n\
+                         Starting over with a new link ({} attempt(s) left).\n",
+                        MAX_LOGINS - round
+                    );
+                    writer
+                        .write_all(message.as_bytes())
+                        .await
+                        .map_err(Error::from)?;
+                }
+                Err(rejection) => return Err(rejection.into()),
+            }
+        }
+
+        unreachable!("the loop always returns on its last round")
     }
+}
 
-    fn notify_fallback(&self, reason: &str) {
-        *self.notice.lock().unwrap_or_else(PoisonError::into_inner) = Some(reason.to_owned());
+impl ChannelMessenger for StdioMessenger {
+    async fn login<A: Authorization>(&self, auth: &A) -> Result<A::Output, LoginError> {
+        // Use async stdin/stdout to avoid blocking Tokio worker threads.
+        Self::login_with(&mut BufReader::new(stdin()), &mut stdout(), auth).await
     }
 }
 
@@ -215,6 +221,7 @@ mod tests {
     use test_log::test;
 
     use super::*;
+    use crate::token::channel_messenger::mock::{Answer, MockAuth};
 
     #[test]
     fn test_uri_to_auth_code() {
@@ -328,42 +335,89 @@ mod tests {
         assert_eq!(String::from_utf8(writer).unwrap(), PROMPT);
     }
 
+    /// The messenger's output for a scripted conversation.
+    async fn converse(input: &[u8], auth: &MockAuth) -> (Result<String, LoginError>, String) {
+        let mut reader = input;
+        let mut writer = Vec::new();
+        let result = StdioMessenger::login_with(&mut reader, &mut writer, auth).await;
+        (result, String::from_utf8(writer).unwrap())
+    }
+
     #[test(tokio::test)]
-    async fn test_notice_is_shown_once() {
-        let mut messenger = StdioMessenger::new();
-        messenger
-            .with_context(AuthContext {
-                auth_url: "https://127.0.0.1:8081".parse().unwrap(),
-                csrf: CsrfToken::new("CSRF".to_string()),
-                redirect_url: "https://127.0.0.1:8081".parse().unwrap(),
-            })
-            .await
-            .unwrap();
+    async fn test_login_reads_the_pasted_address() {
+        let auth = MockAuth::with_fixed_csrf("s");
 
-        messenger.notify_fallback("no browser");
-        assert_eq!(
-            messenger.notice.lock().unwrap().as_deref(),
-            Some("no browser")
+        let (result, out) = converse(b"https://127.0.0.1/?code=c&state=s\n", &auth).await;
+
+        assert_eq!(result.unwrap(), "c");
+        assert!(out.contains("https://auth.example/login"), "{out}");
+        assert!(out.ends_with(PROMPT), "the prompt must come last: {out:?}");
+    }
+
+    #[test(tokio::test)]
+    async fn test_login_shows_why_it_is_a_fallback() {
+        let mut context = MockAuth::default().new_context();
+        assert!(!StdioMessenger::instructions(&context).contains("could not be completed"));
+
+        context.notice = Some("no browser".to_string());
+        let shown = StdioMessenger::instructions(&context);
+        assert!(
+            shown.contains("could not be completed: no browser"),
+            "{shown}"
         );
+    }
 
-        messenger.send_auth_message().await.unwrap();
-        assert!(messenger.notice.lock().unwrap().is_none());
+    #[test(tokio::test)]
+    async fn test_a_rejected_code_starts_over_with_a_new_link() {
+        let auth = MockAuth::with_fixed_csrf("s");
+        auth.answer(Answer::Reject("expired"));
+
+        let (result, out) = converse(
+            b"https://127.0.0.1/?code=bad&state=s\nhttps://127.0.0.1/?code=good&state=s\n",
+            &auth,
+        )
+        .await;
+
+        assert_eq!(result.unwrap(), "good");
+        assert_eq!(auth.exchanged(), ["bad", "good"]);
+        assert_eq!(auth.contexts().len(), 2, "every round has its own context");
+        assert!(out.contains("did not accept that login: expired"), "{out}");
+        assert_eq!(out.matches("manual login and token creation").count(), 2);
+        assert!(out.ends_with(PROMPT), "{out:?}");
+    }
+
+    #[test(tokio::test)]
+    async fn test_gives_up_after_too_many_rejected_codes() {
+        let auth = MockAuth::with_fixed_csrf("s");
+        for _ in 0..MAX_LOGINS {
+            auth.answer(Answer::Reject("expired"));
+        }
+        let line = b"https://127.0.0.1/?code=c&state=s\n".repeat(MAX_LOGINS + 1);
+
+        let (result, _) = converse(&line, &auth).await;
+
+        assert!(matches!(result, Err(LoginError::Channel(_))));
+        assert_eq!(auth.exchanged().len(), MAX_LOGINS);
+    }
+
+    #[test(tokio::test)]
+    async fn test_a_failed_exchange_is_not_retried() {
+        let auth = MockAuth::with_fixed_csrf("s");
+        auth.answer(Answer::Fail("invalid client"));
+        let line = b"https://127.0.0.1/?code=c&state=s\n".repeat(2);
+
+        let (result, _) = converse(&line, &auth).await;
+
+        assert!(matches!(result, Err(LoginError::Fatal(_))));
+        assert_eq!(auth.exchanged().len(), 1);
     }
 
     #[test(tokio::test)]
     #[ignore = "Testing manually for stdio verification. Should be --nocapture"]
     async fn test_stdio_messenger() {
-        let context = AuthContext {
-            auth_url: "https://127.0.0.1:8081".parse().unwrap(),
-            csrf: CsrfToken::new("CSRF".to_string()),
-            redirect_url: "https://127.0.0.1:8081".parse().unwrap(),
-        };
-
-        let mut messenger = StdioMessenger::new();
-        messenger.with_context(context).await.unwrap();
-        messenger.send_auth_message().await.unwrap();
+        let auth = MockAuth::with_fixed_csrf("CSRF").with_redirect_url("https://127.0.0.1:8081");
 
         // you should input https://127.0.0.1:8081/?state=CSRF&code=code
-        assert_eq!("code", messenger.receive_auth_message().await.unwrap());
+        assert_eq!("code", StdioMessenger.login(&auth).await.unwrap());
     }
 }
