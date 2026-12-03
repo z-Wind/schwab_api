@@ -104,17 +104,45 @@ fn is_code_rejected(err: &RequestTokenError) -> bool {
 /// added. It is left out when it could hold credentials.
 fn describe(err: &RequestTokenError) -> String {
     if let oauth2::RequestTokenError::Parse(_, body) = err {
-        let text = String::from_utf8_lossy(body);
+        if body.is_empty() {
+            return err.to_string();
+        }
+
+        let Ok(text) = std::str::from_utf8(body) else {
+            return format!("{err}; server response: {}", describe_binary(body));
+        };
         let may_hold_credentials = ["access_token", "refresh_token", "id_token"]
             .iter()
             .any(|key| text.contains(key));
 
         if !may_hold_credentials && !text.trim().is_empty() {
-            return format!("{err}; server response: {}", sanitize(&text));
+            return format!("{err}; server response: {}", sanitize(text));
         }
     }
 
     err.to_string()
+}
+
+/// A body that is not text (typically compressed data the HTTP client did not decode) is
+/// never printed: it would only fill the terminal with garbage. Its size and first bytes
+/// are enough to recognize what it is.
+fn describe_binary(body: &[u8]) -> String {
+    let kind = match body {
+        [0x1f, 0x8b, ..] => ", looks like gzip",
+        [0x28, 0xb5, 0x2f, 0xfd, ..] => ", looks like zstd",
+        _ => "",
+    };
+    let head = body
+        .iter()
+        .take(4)
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    format!(
+        "<{} bytes of non-text data{kind}; first bytes: {head}>",
+        body.len()
+    )
 }
 
 /// The request never got an answer (no connection, DNS failure, timeout, ...).
@@ -282,8 +310,12 @@ impl<CM: ChannelMessenger> Authorizer<CM> {
                 .refresh_token(AuthorizationCode::new(raw_message))
                 .await
             {
-                Ok(token_result) => break token_result,
+                Ok(token_result) => {
+                    messenger.notify_result(true);
+                    break token_result;
+                }
                 Err(e) if is_code_rejected(&e) => {
+                    messenger.notify_result(false);
                     let reason = describe(&e);
                     tracing::warn!(error = %reason, "authorization code was rejected");
                     if messenger.fallback(self.create_auth_context()).await? {
@@ -295,6 +327,7 @@ impl<CM: ChannelMessenger> Authorizer<CM> {
                     return Err(Error::Token(reason));
                 }
                 Err(e) => {
+                    messenger.notify_result(false);
                     let reason = describe(&e);
                     tracing::error!(error = %reason, "token exchange failed");
                     return Err(Error::Token(reason));
@@ -685,6 +718,9 @@ mod tests {
         rejected.assert_async().await;
         accepted.assert_async().await;
         let guard = auth.messenger.lock().await;
+        // Each messenger is told how the code it delivered turned out.
+        assert_eq!(guard.messengers().0.results(), [false]);
+        assert_eq!(guard.messengers().1.results(), [true]);
         guard.messengers().1.notices()
     }
 
@@ -707,6 +743,47 @@ mod tests {
         let notices = notices_after_rejected_code(400, "").await;
 
         assert_eq!(notices.len(), 1);
+    }
+
+    #[test(tokio::test)]
+    async fn test_a_compressed_error_body_is_not_printed_as_garbage() {
+        let gzip: [u8; 71] = [
+            0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0xab, 0x56, 0x4a, 0x2d,
+            0x2a, 0xca, 0x2f, 0x52, 0xb2, 0x52, 0xca, 0xcc, 0x2b, 0x4b, 0xcc, 0xc9, 0x4c, 0x89,
+            0x4f, 0x2f, 0x4a, 0xcc, 0x2b, 0x51, 0xd2, 0x81, 0x88, 0xc7, 0xa7, 0xa4, 0x16, 0x27,
+            0x17, 0x65, 0x16, 0x94, 0x64, 0xe6, 0xe7, 0x01, 0xd5, 0x24, 0x25, 0xa6, 0x28, 0x24,
+            0xe7, 0xa7, 0xa4, 0x2a, 0xd5, 0x02, 0x00, 0x32, 0xba, 0xa3, 0x17, 0x38, 0x00, 0x00,
+            0x00,
+        ];
+        let mut server = mockito::Server::new_async().await;
+        let _rejected = server
+            .mock("POST", "/token")
+            .match_body(mockito::Matcher::UrlEncoded("code".into(), "bad".into()))
+            .with_status(400)
+            .with_body(gzip)
+            .expect(1)
+            .create_async()
+            .await;
+        let _accepted = mock_exchange(&mut server, "good", 200, TOKEN_JSON).await;
+
+        let default = MockMessenger::default();
+        default.push_receive(Ok("bad"));
+        let other = MockMessenger::default();
+        other.push_receive(Ok("good"));
+        let auth = authorizer_for(&server.url(), CompoundMessenger::new(default, other)).await;
+
+        auth.authorize().await.expect("must fall back and succeed");
+
+        let notices = auth.messenger.lock().await.messengers().1.notices();
+        assert_eq!(notices.len(), 1);
+        assert!(
+            notices[0]
+                .chars()
+                .all(|c| !c.is_control() && c != '\u{fffd}'),
+            "no garbage: {notices:?}"
+        );
+        assert!(notices[0].contains("71 bytes"), "{notices:?}");
+        assert!(notices[0].contains("gzip"), "{notices:?}");
     }
 
     #[test(tokio::test)]

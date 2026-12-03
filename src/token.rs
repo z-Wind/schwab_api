@@ -161,33 +161,15 @@ impl TokenChecker<LocalServerMessenger> {
         tracing::info!("initializing token checker with local server messenger");
 
         let messenger = LocalServerMessenger::new(&certs_dir).await?;
-
-        let authorizer =
-            Authorizer::new(client_id, secret, redirect_url, async_client, messenger).await?;
-
-        tracing::debug!("attempting to load existing token");
-        let token = match Token::load(&path) {
-            Ok(token) => {
-                tracing::info!("existing token loaded successfully");
-                token
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "no existing token found; starting full authorization");
-                authorizer.save(&path).await?
-            }
-        };
-
-        let checker = Self {
+        Self::new_with_custom_auth(
             path,
-            authorizer,
-            token: Mutex::new(token),
-        };
-
-        tracing::debug!("performing initial token check/update");
-        checker.check_or_update().await?;
-
-        tracing::info!("token checker with local server initialized successfully");
-        Ok(checker)
+            client_id,
+            secret,
+            redirect_url,
+            async_client,
+            messenger,
+        )
+        .await
     }
 }
 

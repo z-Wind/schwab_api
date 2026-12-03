@@ -67,6 +67,16 @@ pub trait ChannelMessenger: Sync + Send {
     fn notify_fallback(&self, reason: &str) {
         let _ = reason;
     }
+
+    /// Tells a messenger how the authorization code it delivered turned out: `true` if it was
+    /// exchanged for a token, `false` if the exchange failed.
+    ///
+    /// A messenger that talks to the user through a browser can use this to show the real
+    /// outcome instead of guessing. Called once per delivered code. The default
+    /// implementation ignores it.
+    fn notify_result(&self, success: bool) {
+        let _ = success;
+    }
 }
 
 #[cfg(test)]
@@ -90,6 +100,7 @@ pub(crate) mod mock {
         pub(crate) sends: Mutex<usize>,
         pub(crate) receives: Mutex<usize>,
         pub(crate) notices: Mutex<Vec<String>>,
+        pub(crate) results: Mutex<Vec<bool>>,
     }
 
     impl MockMessenger {
@@ -121,6 +132,10 @@ pub(crate) mod mock {
 
         pub(crate) fn notices(&self) -> Vec<String> {
             self.notices.lock().unwrap().clone()
+        }
+
+        pub(crate) fn results(&self) -> Vec<bool> {
+            self.results.lock().unwrap().clone()
         }
     }
 
@@ -155,6 +170,10 @@ pub(crate) mod mock {
 
         fn notify_fallback(&self, reason: &str) {
             self.notices.lock().unwrap().push(reason.to_owned());
+        }
+
+        fn notify_result(&self, success: bool) {
+            self.results.lock().unwrap().push(success);
         }
     }
 }

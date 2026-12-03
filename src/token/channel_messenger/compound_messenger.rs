@@ -249,6 +249,15 @@ impl<CM0: ChannelMessenger, CM1: ChannelMessenger> ChannelMessenger
         // Only the secondary messenger is ever a fallback target.
         self.other.notify_fallback(reason);
     }
+
+    fn notify_result(&self, success: bool) {
+        // The code came from whichever messenger is active, and only that one can show it.
+        match self.current() {
+            ActiveMessenger::Primary => self.default.notify_result(success),
+            ActiveMessenger::Secondary => self.other.notify_result(success),
+            ActiveMessenger::Exhausted => {}
+        }
+    }
 }
 
 #[cfg(test)]

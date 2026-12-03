@@ -14,7 +14,10 @@ use std::{
     result::Result,
     sync::{Mutex, PoisonError},
 };
-use tokio::time::{Duration, timeout};
+use tokio::{
+    sync::watch,
+    time::{Duration, sleep, timeout},
+};
 use tracing::instrument;
 use url::Url;
 
@@ -31,11 +34,20 @@ const DEFAULT_CALLBACK_TIMEOUT: Duration = Duration::from_mins(5);
 /// Graceful shutdown period allowing in-flight HTTP responses to finish flushing.
 const SERVER_SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(10);
 
+/// How long the browser is kept waiting for the outcome of the token exchange before it is
+/// shown a neutral page. The exchange is a single HTTP request, so this is only a safety net
+/// for callers that never report the outcome.
+const RESULT_WAIT: Duration = Duration::from_secs(30);
+
 /// What the callback handler reports to the waiting messenger.
 type CallbackResult = Result<String, Error>;
 
+/// How the token exchange for the delivered code turned out. `None` until it is known.
+type Outcome = Option<bool>;
+
 /// RAII guard that ensures the local HTTPS server gracefully shuts down
 /// and releases its bound port when dropped (on success, error, or cancellation).
+#[derive(Debug)]
 struct ServerShutdownGuard(Handle<SocketAddr>);
 
 impl Drop for ServerShutdownGuard {
@@ -54,6 +66,12 @@ pub struct LocalServerMessenger {
     rx: Option<Receiver<CallbackResult>>,
     app_state: Option<AppState>,
     auth_url: Option<Url>,
+    /// Tells the callback handler (and so the browser) how the token exchange went.
+    result_tx: Option<watch::Sender<Outcome>>,
+
+    /// Keeps the server alive after the code was received, until the outcome is known and
+    /// the browser has been answered.
+    server: Mutex<Option<ServerShutdownGuard>>,
 
     /// Bound by `send_auth_message` *before* the browser is opened, so that a port that
     /// cannot be bound is reported before the user is sent to a login page.
@@ -116,6 +134,8 @@ impl LocalServerMessenger {
             rx: None,
             app_state: None,
             auth_url: None,
+            result_tx: None,
+            server: Mutex::new(None),
             listener: Mutex::new(None),
         })
     }
@@ -126,6 +146,28 @@ impl LocalServerMessenger {
     pub fn with_callback_timeout(mut self, callback_timeout: Duration) -> Self {
         self.callback_timeout = callback_timeout;
         self
+    }
+
+    /// Shuts down a server left running after the previous round.
+    fn stop_server(&self) {
+        self.server
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+    }
+
+    /// The browser is still waiting for its answer, which depends on how the token exchange
+    /// goes. Keeps the server up until `notify_result`, or until a watchdog gives up.
+    fn keep_server_until_result(
+        &self,
+        guard: ServerShutdownGuard,
+        watchdog_handle: Handle<SocketAddr>,
+    ) {
+        *self.server.lock().unwrap_or_else(PoisonError::into_inner) = Some(guard);
+        tokio::spawn(async move {
+            sleep(RESULT_WAIT + SERVER_SHUTDOWN_GRACE_PERIOD).await;
+            watchdog_handle.graceful_shutdown(Some(SERVER_SHUTDOWN_GRACE_PERIOD));
+        });
     }
 
     fn release_listener(&self) {
@@ -143,6 +185,7 @@ impl ChannelMessenger for LocalServerMessenger {
 
         // A port left bound by an aborted round must not outlive it.
         self.release_listener();
+        self.stop_server();
 
         // A bounded channel of capacity 1 is sufficient for a single OAuth callback.
         // A fresh channel per attempt also drops anything left over from an earlier one.
@@ -157,7 +200,13 @@ impl ChannelMessenger for LocalServerMessenger {
 
         tracing::debug!(addr = ?self.addr, "socket address configured");
 
-        self.app_state = Some(AppState { csrf, tx });
+        let (result_tx, result_rx) = watch::channel(None);
+        self.result_tx = Some(result_tx);
+        self.app_state = Some(AppState {
+            csrf,
+            tx,
+            result: result_rx,
+        });
         self.rx = Some(rx);
         self.auth_url = Some(context.auth_url);
 
@@ -260,6 +309,7 @@ impl ChannelMessenger for LocalServerMessenger {
 
         let handle = Handle::new();
         let shutdown_guard = ServerShutdownGuard(handle.clone());
+        let watchdog_handle = handle.clone();
 
         let service = app(app_state).into_make_service();
 
@@ -319,14 +369,27 @@ impl ChannelMessenger for LocalServerMessenger {
             }
         };
 
-        // Explicitly drop the guard to trigger graceful shutdown if the server is still running,
-        // and wait for the server task to finish flushing the HTTP response and release the port.
+        if result.is_ok() {
+            self.keep_server_until_result(shutdown_guard, watchdog_handle);
+            return result;
+        }
+
+        // Trigger graceful shutdown if the server is still running, and wait for the server
+        // task to finish flushing the HTTP response and release the port.
         drop(shutdown_guard);
         if !server_task.is_finished() {
             let _ = server_task.await;
         }
 
         result
+    }
+
+    fn notify_result(&self, success: bool) {
+        if let Some(result_tx) = &self.result_tx {
+            result_tx.send_replace(Some(success));
+        }
+        // Graceful: the browser's pending response is still written before the server stops.
+        self.stop_server();
     }
 }
 
@@ -373,6 +436,7 @@ fn app(app_state: AppState) -> Router {
 struct AppState {
     csrf: CsrfToken,
     tx: Sender<CallbackResult>,
+    result: watch::Receiver<Outcome>,
 }
 
 #[instrument(skip_all)]
@@ -380,6 +444,7 @@ async fn get_code(
     Query(query): Query<AuthRequest>,
     State(csrf): State<CsrfToken>,
     State(tx): State<Sender<CallbackResult>>,
+    State(mut result): State<watch::Receiver<Outcome>>,
 ) -> Response {
     tracing::debug!("received OAuth callback request");
 
@@ -438,18 +503,35 @@ async fn get_code(
         }
     }
 
-    Html(
-        r"
-        <html>
-        <head><title>Authorization Successful</title></head>
-        <body>
-            <h1>✓ Authorization Successful</h1>
-            <p>You can now safely close this window.</p>
-        </body>
-        </html>
-        ",
-    )
-    .into_response()
+    // The code is only the first half of the login. Hold the browser until the token exchange
+    // has finished, so the page can say how it really went.
+    let outcome = match timeout(RESULT_WAIT, result.wait_for(Option::is_some)).await {
+        Ok(Ok(outcome)) => *outcome,
+        _ => None,
+    };
+
+    result_page(outcome).into_response()
+}
+
+fn result_page(outcome: Outcome) -> Html<&'static str> {
+    Html(match outcome {
+        Some(true) => {
+            "<html><head><title>Login Successful</title></head><body>\
+             <h1>✓ Login Successful</h1><p>You can now safely close this window.</p>\
+             </body></html>"
+        }
+        Some(false) => {
+            "<html><head><title>Login Failed</title></head><body>\
+             <h1>Login Failed</h1><p>The authorization code was not accepted. \
+             Please go back to the application and follow its instructions.</p>\
+             </body></html>"
+        }
+        None => {
+            "<html><head><title>Authorization Code Received</title></head><body>\
+             <h1>Authorization Code Received</h1><p>You can close this window.</p>\
+             </body></html>"
+        }
+    })
 }
 
 fn parse_socket_addr(url: &Url) -> Result<SocketAddr, String> {
@@ -488,8 +570,14 @@ mod tests {
 
     use super::*;
 
-    fn config(csrf: CsrfToken, tx: Sender<CallbackResult>) -> AppState {
-        AppState { csrf, tx }
+    /// The sender stands in for the messenger: it reports how the token exchange went.
+    fn config(
+        csrf: CsrfToken,
+        tx: Sender<CallbackResult>,
+        outcome: Outcome,
+    ) -> (AppState, watch::Sender<Outcome>) {
+        let (result_tx, result) = watch::channel(outcome);
+        (AppState { csrf, tx, result }, result_tx)
     }
 
     fn free_port() -> u16 {
@@ -508,7 +596,9 @@ mod tests {
             .build()
             .unwrap();
 
-        let response = app(config(csrf, tx))
+        // Abnormal callbacks are answered at once; the outcome is only awaited for a good code.
+        let (state, _result_tx) = config(csrf, tx, None);
+        let response = app(state)
             .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
             .await
             .unwrap();
@@ -583,8 +673,7 @@ mod tests {
         assert!(bind_listener(addr).is_ok());
     }
 
-    #[test(tokio::test)]
-    async fn test_router() {
+    async fn good_callback_page(outcome: Outcome) -> String {
         let (tx, rx) = async_channel::unbounded();
         let csrf = CsrfToken::new_random();
 
@@ -593,28 +682,67 @@ mod tests {
             .build()
             .unwrap();
 
-        let response = app(config(csrf, tx))
+        let (state, _result_tx) = config(csrf, tx, outcome);
+        let response = app(state)
             .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
             .await
             .unwrap();
 
         assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(rx.recv().await.unwrap().unwrap(), "code");
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
-        assert_eq!(
-            String::from_utf8(bytes.to_vec()).unwrap(),
-            r"
-        <html>
-        <head><title>Authorization Successful</title></head>
-        <body>
-            <h1>✓ Authorization Successful</h1>
-            <p>You can now safely close this window.</p>
-        </body>
-        </html>
-        "
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    #[test(tokio::test)]
+    async fn test_router_shows_how_the_login_really_went() {
+        let success = good_callback_page(Some(true)).await;
+        assert!(success.contains("Login Successful"), "{success}");
+
+        let failure = good_callback_page(Some(false)).await;
+        assert!(failure.contains("Login Failed"), "{failure}");
+        assert!(!failure.contains("Successful"), "{failure}");
+    }
+
+    #[test(tokio::test)]
+    async fn test_router_holds_the_browser_until_the_outcome_is_known() {
+        let (tx, _rx) = async_channel::unbounded();
+        let csrf = CsrfToken::new_random();
+        let uri = Uri::builder()
+            .path_and_query(format!("/?code=code&state={}", csrf.secret()))
+            .build()
+            .unwrap();
+
+        let (state, result_tx) = config(csrf, tx, None);
+        let request = app(state).oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap());
+        tokio::pin!(request);
+
+        // Nothing is answered while the exchange is still running ...
+        assert!(
+            timeout(Duration::from_millis(200), &mut request)
+                .await
+                .is_err()
         );
-        assert_eq!(rx.recv().await.unwrap().unwrap(), "code");
+
+        // ... and the answer follows the outcome as soon as it is known.
+        result_tx.send_replace(Some(false));
+        let response = timeout(Duration::from_secs(5), request)
+            .await
+            .expect("must answer once the outcome is known")
+            .unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&bytes).contains("Login Failed"));
+    }
+
+    #[test]
+    fn test_result_page_without_an_outcome_does_not_claim_anything() {
+        let page = result_page(None).0;
+        assert!(page.contains("Authorization Code Received"));
+        assert!(!page.contains("Successful") && !page.contains("Failed"));
     }
 
     #[test(tokio::test)]
@@ -730,6 +858,10 @@ mod tests {
 
     /// Requests `/?{query}` over real TLS, retrying while the server is still starting up.
     async fn https_get(port: u16, query: &str) -> StatusCode {
+        https_get_page(port, query).await.0
+    }
+
+    async fn https_get_page(port: u16, query: &str) -> (StatusCode, String) {
         let client = reqwest::Client::builder()
             .danger_accept_invalid_certs(true)
             .build()
@@ -738,7 +870,10 @@ mod tests {
 
         for _ in 0..100 {
             match client.get(&url).send().await {
-                Ok(response) => return response.status(),
+                Ok(response) => {
+                    let status = response.status();
+                    return (status, response.text().await.unwrap());
+                }
                 Err(e) if e.is_connect() => tokio::time::sleep(Duration::from_millis(50)).await,
                 Err(e) => panic!("request failed: {e}"),
             }
@@ -762,29 +897,98 @@ mod tests {
         messenger
     }
 
-    #[test(tokio::test)]
-    async fn test_receive_over_real_https() {
-        let port = free_port();
+    async fn port_is_released(port: u16) -> bool {
+        for _ in 0..100 {
+            if bind_listener(SocketAddr::from(([127, 0, 0, 1], port))).is_ok() {
+                return true;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        false
+    }
+
+    /// Delivers a good code over real TLS, reports `success` for it and returns the page the
+    /// browser got.
+    async fn browser_page_after(port: u16, success: bool) -> String {
         let messenger = messenger_for(port).await;
 
+        let server_side = async {
+            let code = timeout(Duration::from_secs(30), messenger.receive_auth_message())
+                .await
+                .expect("timed out")
+                .unwrap();
+            assert_eq!(code, "abc");
+            // The browser is waiting for this.
+            messenger.notify_result(success);
+        };
         let client_side = async {
             // A stray request first: it is answered but must not end the wait.
             let probe = https_get(port, "").await;
-            let callback = https_get(port, "code=abc&state=CSRF").await;
-            (probe, callback)
+            assert_eq!(probe, StatusCode::BAD_REQUEST);
+            https_get_page(port, "code=abc&state=CSRF").await
         };
-        let (received, (probe, callback)) = tokio::join!(
-            timeout(Duration::from_secs(30), messenger.receive_auth_message()),
-            client_side
-        );
+        let ((), (status, page)) = tokio::join!(server_side, client_side);
 
-        assert_eq!(probe, StatusCode::BAD_REQUEST);
-        assert_eq!(callback, StatusCode::OK);
-        assert_eq!(received.expect("timed out").unwrap(), "abc");
+        assert_eq!(status, StatusCode::OK);
         assert!(
-            bind_listener(SocketAddr::from(([127, 0, 0, 1], port))).is_ok(),
-            "the port must be released once the code was received"
+            port_is_released(port).await,
+            "the port must be released once the outcome was reported"
         );
+        page
+    }
+
+    #[test(tokio::test)]
+    async fn test_browser_is_told_the_login_succeeded() {
+        let page = browser_page_after(free_port(), true).await;
+        assert!(page.contains("Login Successful"), "{page}");
+    }
+
+    #[test(tokio::test)]
+    async fn test_browser_is_told_the_login_failed() {
+        let page = browser_page_after(free_port(), false).await;
+        assert!(page.contains("Login Failed"), "{page}");
+    }
+
+    #[test(tokio::test)]
+    async fn test_with_context_stops_a_server_that_never_got_an_outcome() {
+        let port = free_port();
+        let mut messenger = messenger_for(port).await;
+
+        let server_side = async {
+            let code = timeout(Duration::from_secs(30), messenger.receive_auth_message())
+                .await
+                .expect("timed out")
+                .unwrap();
+            assert_eq!(code, "abc");
+
+            // The next round starts without the previous outcome ever being reported.
+            messenger
+                .with_context(AuthContext {
+                    auth_url: "https://127.0.0.1:8081".parse().unwrap(),
+                    csrf: CsrfToken::new("CSRF2".to_string()),
+                    redirect_url: format!("https://127.0.0.1:{port}").parse().unwrap(),
+                })
+                .await
+                .unwrap();
+        };
+        // The browser must be released rather than left hanging.
+        let (page, ()) = tokio::join!(
+            async {
+                timeout(
+                    Duration::from_secs(10),
+                    https_get_page(port, "code=abc&state=CSRF"),
+                )
+                .await
+            },
+            server_side
+        );
+        let (status, page) = page.expect("the browser was left hanging");
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            !page.contains("Successful") && !page.contains("Failed"),
+            "{page}"
+        );
+        assert!(port_is_released(port).await);
     }
 
     #[test(tokio::test)]
