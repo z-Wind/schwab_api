@@ -104,8 +104,8 @@ impl TryFrom<Order> for OrderRequest {
                 value
                     .order_leg_collection
                     .into_iter()
-                    .map(Into::into)
-                    .collect(),
+                    .map(TryInto::try_into)
+                    .collect::<Result<Vec<_>, _>>()?,
             ),
             activation_price: value.activation_price,
             special_instruction: value.special_instruction,
@@ -265,18 +265,20 @@ pub struct OrderLegCollectionRequest {
     pub quantity: Number,
 }
 
-impl From<OrderLegCollection> for OrderLegCollectionRequest {
-    fn from(value: OrderLegCollection) -> Self {
-        Self {
-            instrument: value.instrument.into(),
+impl TryFrom<OrderLegCollection> for OrderLegCollectionRequest {
+    type Error = Error;
+
+    fn try_from(value: OrderLegCollection) -> Result<Self, Self::Error> {
+        Ok(Self {
+            instrument: value.instrument.try_into()?,
             instruction: value.instruction,
             quantity: value.quantity,
-        }
+        })
     }
 }
 
 /// Similar to `super::accounts::AccountsInstrument`, but more simple
-/// only support Equity, Option now in schwab API
+/// only support Equity, Option now in schwab API; converting any other asset type fails
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "assetType", rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum InstrumentRequest {
@@ -284,58 +286,42 @@ pub enum InstrumentRequest {
     Option { symbol: String },
 }
 
-impl From<AccountsInstrument> for InstrumentRequest {
-    fn from(value: AccountsInstrument) -> Self {
+impl TryFrom<AccountsInstrument> for InstrumentRequest {
+    type Error = Error;
+
+    fn try_from(value: AccountsInstrument) -> Result<Self, Self::Error> {
         match value {
-            AccountsInstrument::CashEquivalent(x) => Self::Equity {
+            AccountsInstrument::Equity(x) => Ok(Self::Equity {
                 symbol: x.accounts_base_instrument.symbol,
-            },
-            AccountsInstrument::Equity(x) => Self::Equity {
+            }),
+            AccountsInstrument::Option(x) => Ok(Self::Option {
                 symbol: x.accounts_base_instrument.symbol,
-            },
-            AccountsInstrument::FixedIncome(x) => Self::Equity {
-                symbol: x.accounts_base_instrument.symbol,
-            },
-            AccountsInstrument::MutualFund(x) => Self::Equity {
-                symbol: x.accounts_base_instrument.symbol,
-            },
-            AccountsInstrument::Option(x) => Self::Option {
-                symbol: x.accounts_base_instrument.symbol,
-            },
-            AccountsInstrument::Index(x) => Self::Equity {
-                symbol: x.accounts_base_instrument.symbol,
-            },
-            AccountsInstrument::Currency(x) => Self::Equity {
-                symbol: x.accounts_base_instrument.symbol,
-            },
-            AccountsInstrument::CollectiveInvestment(x) => Self::Equity {
-                symbol: x.accounts_base_instrument.symbol,
-            },
+            }),
+            other => Err(unsupported(&format!("{other:?}"))),
         }
     }
 }
 
-impl From<InstrumentResponse> for InstrumentRequest {
-    fn from(value: InstrumentResponse) -> Self {
+impl TryFrom<InstrumentResponse> for InstrumentRequest {
+    type Error = Error;
+
+    fn try_from(value: InstrumentResponse) -> Result<Self, Self::Error> {
         match value.asset_type {
-            InstrumentAssetType::Bond
-            | InstrumentAssetType::Equity
-            | InstrumentAssetType::Etf
-            | InstrumentAssetType::Extended
-            | InstrumentAssetType::Forex
-            | InstrumentAssetType::Future
-            | InstrumentAssetType::Fundamental
-            | InstrumentAssetType::Index
-            | InstrumentAssetType::Indicator
-            | InstrumentAssetType::MutualFund
-            | InstrumentAssetType::Unknown => Self::Equity {
+            InstrumentAssetType::Equity | InstrumentAssetType::Etf => Ok(Self::Equity {
                 symbol: value.symbol,
-            },
-            InstrumentAssetType::FutureOption | InstrumentAssetType::Option => Self::Option {
+            }),
+            InstrumentAssetType::Option => Ok(Self::Option {
                 symbol: value.symbol,
-            },
+            }),
+            other => Err(unsupported(&format!("{other:?} ({})", value.symbol))),
         }
     }
+}
+
+fn unsupported(what: &str) -> Error {
+    Error::Conversion(format!(
+        "{what} cannot be converted to an order instrument: the Schwab API only supports EQUITY and OPTION orders"
+    ))
 }
 
 #[cfg(test)]
@@ -344,6 +330,7 @@ mod tests {
     use serde_json::json;
     use test_log::test;
 
+    use crate::model::trader::accounts::{AccountEquity, AccountMutualFund, AccountOption};
     use crate::to_number;
 
     use super::*;
@@ -833,5 +820,22 @@ mod tests {
             expected,
             Config::new(CompareMode::Inclusive).numeric_mode(NumericMode::AssumeFloat)
         );
+    }
+
+    #[test]
+    fn test_unsupported_instruments_are_rejected() {
+        let equity = AccountsInstrument::Equity(AccountEquity::default());
+        assert!(matches!(
+            InstrumentRequest::try_from(equity),
+            Ok(InstrumentRequest::Equity { .. })
+        ));
+        let option = AccountsInstrument::Option(AccountOption::default());
+        assert!(matches!(
+            InstrumentRequest::try_from(option),
+            Ok(InstrumentRequest::Option { .. })
+        ));
+        let fund = AccountsInstrument::MutualFund(AccountMutualFund::default());
+        let err = InstrumentRequest::try_from(fund).unwrap_err();
+        assert!(matches!(err, Error::Conversion(_)), "{err}");
     }
 }

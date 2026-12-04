@@ -942,9 +942,10 @@ mod tests {
             model::trader::order::OrderType::Limit
         );
         assert_eq!(
-            Into::<InstrumentRequest>::into(
+            InstrumentRequest::try_from(
                 order_post_check.order_leg_collection[0].instrument.clone()
-            ),
+            )
+            .unwrap(),
             symbol
         );
         assert_eq!(
@@ -984,9 +985,8 @@ mod tests {
             model::trader::order::OrderType::Limit
         );
         assert_eq!(
-            Into::<InstrumentRequest>::into(
-                order_put_check.order_leg_collection[0].instrument.clone()
-            ),
+            InstrumentRequest::try_from(order_put_check.order_leg_collection[0].instrument.clone())
+                .unwrap(),
             symbol
         );
         assert_eq!(

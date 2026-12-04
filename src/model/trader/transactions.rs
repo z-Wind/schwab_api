@@ -57,9 +57,13 @@ pub struct TransferItem {
     pub position_effect: Option<TransferItemPositionEffect>,
 }
 
+/// Schwab sometimes returns the same key twice inside one object (e.g. a repeated `assetType`),
+/// which serde rejects as `duplicate field`.
+/// Reading the object into a [`Map`] first de-duplicates the keys (the last one wins), and only
+/// then is it deserialized into `T`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(transparent)]
-pub struct DuplicatedKey<T: DeserializeOwned>(T);
+pub struct DuplicatedKey<T>(T);
 
 impl<'de, T: DeserializeOwned> Deserialize<'de> for DuplicatedKey<T> {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
