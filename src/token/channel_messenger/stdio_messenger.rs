@@ -7,7 +7,7 @@ use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader, stdin, stdout,
 };
 
-use super::{AuthContext, Authorization, ChannelMessenger, LoginError, Rejection};
+use super::{AuthContext, Authorization, ChannelMessenger, Rejection};
 use crate::error::Error;
 use crate::token::callback::AuthRequest;
 
@@ -38,7 +38,7 @@ impl StdioMessenger {
     /// Neither the address nor the code is ever logged: both are credentials.
     fn uri_to_auth_code(uri: &Uri, csrf: &CsrfToken) -> Result<String, Error> {
         let Query(query): Query<AuthRequest> = Query::try_from_uri(uri)
-            .map_err(|e| Error::Token(format!("Invalid callback URI format: {e}")))?;
+            .map_err(|e| Error::InvalidCallback(format!("Invalid callback URI format: {e}")))?;
 
         query.into_code(csrf)
     }
@@ -161,7 +161,7 @@ Please follow these instructions exactly:
         reader: &mut R,
         writer: &mut W,
         auth: &A,
-    ) -> Result<A::Output, LoginError>
+    ) -> Result<A::Output, Error>
     where
         R: AsyncBufRead + Unpin + Send,
         W: AsyncWrite + Unpin + Send,
@@ -184,8 +184,10 @@ Please follow these instructions exactly:
 
             let code = Self::prompt_for_code(reader, writer, &context.csrf)
                 .await
-                .inspect_err(|e| {
+                .map_err(|e| {
                     tracing::error!(error = %e, "failed to obtain the callback URL from stdin");
+                    // The terminal failed this login; another channel may still work.
+                    Error::ChannelMessenger(e.to_string())
                 })?;
 
             match auth.exchange(code).await {
@@ -210,7 +212,7 @@ Please follow these instructions exactly:
 }
 
 impl ChannelMessenger for StdioMessenger {
-    async fn login<A: Authorization>(&self, auth: &A) -> Result<A::Output, LoginError> {
+    async fn login<A: Authorization>(&self, auth: &A) -> Result<A::Output, Error> {
         // Use async stdin/stdout to avoid blocking Tokio worker threads.
         Self::login_with(&mut BufReader::new(stdin()), &mut stdout(), auth).await
     }
@@ -249,7 +251,7 @@ mod tests {
         let uri = Uri::from_static("/callback?code=test_code&state=wrong_state");
 
         let result = StdioMessenger::uri_to_auth_code(&uri, &csrf);
-        assert!(matches!(result, Err(Error::Token(_))));
+        assert!(matches!(result, Err(Error::InvalidCallback(_))));
     }
 
     #[test]
@@ -258,7 +260,7 @@ mod tests {
         let uri = Uri::from_static("/callback?invalid=params");
 
         let result = StdioMessenger::uri_to_auth_code(&uri, &csrf);
-        assert!(matches!(result, Err(Error::Token(_))));
+        assert!(matches!(result, Err(Error::InvalidCallback(_))));
     }
 
     #[test]
@@ -277,7 +279,7 @@ mod tests {
 
         assert!(matches!(
             StdioMessenger::uri_to_auth_code(&uri, &csrf),
-            Err(Error::Token(_))
+            Err(Error::InvalidCallback(_))
         ));
     }
 
@@ -336,7 +338,7 @@ mod tests {
     }
 
     /// The messenger's output for a scripted conversation.
-    async fn converse(input: &[u8], auth: &MockAuth) -> (Result<String, LoginError>, String) {
+    async fn converse(input: &[u8], auth: &MockAuth) -> (Result<String, Error>, String) {
         let mut reader = input;
         let mut writer = Vec::new();
         let result = StdioMessenger::login_with(&mut reader, &mut writer, auth).await;
@@ -396,7 +398,7 @@ mod tests {
 
         let (result, _) = converse(&line, &auth).await;
 
-        assert!(matches!(result, Err(LoginError::Channel(_))));
+        assert!(matches!(result, Err(Error::CodeRejected(_))), "{result:?}");
         assert_eq!(auth.exchanged().len(), MAX_LOGINS);
     }
 
@@ -408,7 +410,10 @@ mod tests {
 
         let (result, _) = converse(&line, &auth).await;
 
-        assert!(matches!(result, Err(LoginError::Fatal(_))));
+        assert!(
+            matches!(&result, Err(e) if !e.is_channel_failure()),
+            "{result:?}"
+        );
         assert_eq!(auth.exchanged().len(), 1);
     }
 

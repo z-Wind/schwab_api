@@ -11,9 +11,9 @@ use tokio::sync::Mutex;
 use tracing::instrument;
 
 use crate::error::Error;
+use channel_messenger::ChannelMessenger;
 use channel_messenger::local_server::LocalServerMessenger;
 use channel_messenger::stdio_messenger::StdioMessenger;
-use channel_messenger::{ChannelMessenger, LoginError};
 use oauth::OAuthClient;
 use store::Token;
 
@@ -79,10 +79,7 @@ impl<CM: ChannelMessenger> TokenChecker<CM> {
         // Checked first so that the user is not sent to a login page for nothing.
         client.ensure_reachable().await?;
 
-        let token = channel
-            .login(client)
-            .await
-            .map_err(LoginError::into_error)?;
+        let token = channel.login(client).await?;
         token.save(path)?;
 
         tracing::info!("token authorized and saved successfully");

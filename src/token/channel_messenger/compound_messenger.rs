@@ -7,7 +7,7 @@
 
 use tracing::instrument;
 
-use super::{AuthContext, Authorization, ChannelMessenger, LoginError, Rejection};
+use super::{AuthContext, Authorization, ChannelMessenger, Rejection};
 use crate::error::Error;
 
 #[derive(Debug)]
@@ -47,12 +47,12 @@ impl<CM0: ChannelMessenger, CM1: ChannelMessenger> ChannelMessenger
     for CompoundMessenger<CM0, CM1>
 {
     #[instrument(skip_all)]
-    async fn login<A: Authorization>(&self, auth: &A) -> Result<A::Output, LoginError> {
+    async fn login<A: Authorization>(&self, auth: &A) -> Result<A::Output, Error> {
         let default_error = match self.default.login(auth).await {
             Ok(output) => return Ok(output),
             // Another channel would not help either.
-            Err(e @ LoginError::Fatal(_)) => return Err(e),
-            Err(LoginError::Channel(e)) => e,
+            Err(e) if !e.is_channel_failure() => return Err(e),
+            Err(e) => e,
         };
 
         tracing::warn!(error = %default_error, "default messenger failed; falling back to the secondary messenger");
@@ -63,13 +63,13 @@ impl<CM0: ChannelMessenger, CM1: ChannelMessenger> ChannelMessenger
         };
         match self.other.login(&fallback).await {
             Ok(output) => Ok(output),
-            Err(e @ LoginError::Fatal(_)) => Err(e),
-            Err(LoginError::Channel(other_error)) => {
+            Err(other_error) if other_error.is_channel_failure() => {
                 tracing::error!(error = %other_error, "secondary messenger failed too");
-                Err(LoginError::Channel(Error::ChannelMessenger(format!(
+                Err(Error::ChannelMessenger(format!(
                     "No messenger could complete the login: {default_error}; {other_error}"
-                ))))
+                )))
             }
+            Err(e) => Err(e),
         }
     }
 }
@@ -154,7 +154,7 @@ mod tests {
 
         let err = messenger.login(&auth).await.unwrap_err();
 
-        assert!(matches!(err, LoginError::Fatal(_)), "{err}");
+        assert!(!err.is_channel_failure(), "{err}");
         assert_eq!(messenger.other.logins(), 0);
     }
 
@@ -169,9 +169,7 @@ mod tests {
 
         let message = err.to_string();
         assert!(
-            matches!(err, LoginError::Channel(_))
-                && message.contains("first")
-                && message.contains("second"),
+            err.is_channel_failure() && message.contains("first") && message.contains("second"),
             "{message}"
         );
     }

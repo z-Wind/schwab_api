@@ -27,7 +27,7 @@ use tokio::{
 use tracing::instrument;
 use url::Url;
 
-use super::{Authorization, ChannelMessenger, LoginError};
+use super::{Authorization, ChannelMessenger};
 use crate::{error::Error, token::callback::AuthRequest};
 
 /// Default duration to wait for the OAuth callback before timing out.
@@ -133,7 +133,7 @@ impl LocalServerMessenger {
 
     /// One login. `open_browser` sends the user to the login page; it is a parameter so that
     /// the tests can play the browser.
-    async fn login_via<A, B, Fut>(&self, auth: &A, open_browser: B) -> Result<A::Output, LoginError>
+    async fn login_via<A, B, Fut>(&self, auth: &A, open_browser: B) -> Result<A::Output, Error>
     where
         A: Authorization,
         B: FnOnce(Url) -> Fut + Send,
@@ -188,13 +188,13 @@ impl LocalServerMessenger {
                 let exchanged = auth.exchange(code).await;
                 // The browser has been waiting for this.
                 let _ = outcome.send(exchanged.is_ok());
-                exchanged.map_err(LoginError::from)
+                exchanged.map_err(Error::from)
             }
             Ok(Callback::Invalid(e)) => {
                 tracing::warn!(error = %e, "callback was invalid");
-                Err(e.into())
+                Err(Error::ChannelMessenger(format!("Invalid callback: {e}")))
             }
-            Err(e) => Err(e.into()),
+            Err(e) => Err(e),
         };
 
         // Trigger graceful shutdown, and wait for the server task to finish flushing the
@@ -210,7 +210,7 @@ impl LocalServerMessenger {
 
 impl ChannelMessenger for LocalServerMessenger {
     #[instrument(skip_all)]
-    async fn login<A: Authorization>(&self, auth: &A) -> Result<A::Output, LoginError> {
+    async fn login<A: Authorization>(&self, auth: &A) -> Result<A::Output, Error> {
         self.login_via(auth, |auth_url| async move {
             // Headless machines often "open" a browser successfully without anything appearing.
             if let Some(reason) =
@@ -523,7 +523,10 @@ mod tests {
 
             assert_eq!(status, StatusCode::BAD_REQUEST, "query: {query:?}");
             assert!(
-                matches!(received.try_recv(), Ok(Callback::Invalid(Error::Token(_)))),
+                matches!(
+                    received.try_recv(),
+                    Ok(Callback::Invalid(Error::InvalidCallback(_)))
+                ),
                 "query: {query:?}"
             );
         }
@@ -634,7 +637,7 @@ mod tests {
         auth: &MockAuth,
         port: u16,
         queries: &'static [&'static str],
-    ) -> (Result<String, LoginError>, Vec<(StatusCode, String)>) {
+    ) -> (Result<String, Error>, Vec<(StatusCode, String)>) {
         let (answers_tx, answers_rx) = async_channel::unbounded();
         let result = tokio::time::timeout(
             Duration::from_secs(30),
@@ -694,7 +697,7 @@ mod tests {
 
         let err = result.unwrap_err();
         assert!(
-            matches!(&err, LoginError::Channel(_)) && err.to_string().contains("expired"),
+            matches!(&err, Error::CodeRejected(_)) && err.to_string().contains("expired"),
             "{err}"
         );
         assert!(answers[0].1.contains("Login Failed"), "{answers:?}");
@@ -711,7 +714,10 @@ mod tests {
         let (result, answers) =
             login_with_browser(&messenger().await, &auth, port, &["code=abc&state=CSRF"]).await;
 
-        assert!(matches!(result, Err(LoginError::Fatal(_))));
+        assert!(
+            matches!(&result, Err(e) if !e.is_channel_failure()),
+            "{result:?}"
+        );
         assert!(answers[0].1.contains("Login Failed"), "{answers:?}");
     }
 
@@ -730,7 +736,7 @@ mod tests {
 
         let err = result.unwrap_err();
         assert!(
-            matches!(&err, LoginError::Channel(_)) && err.to_string().contains("access_denied"),
+            err.is_channel_failure() && err.to_string().contains("access_denied"),
             "{err}"
         );
         assert_eq!(answers[0].0, StatusCode::BAD_REQUEST);
@@ -752,7 +758,7 @@ mod tests {
 
         let err = result.unwrap_err();
         assert!(
-            matches!(&err, LoginError::Channel(_)) && err.to_string().contains("Timed out"),
+            err.is_channel_failure() && err.to_string().contains("Timed out"),
             "{err}"
         );
         assert!(port_is_free(port));
@@ -769,7 +775,7 @@ mod tests {
             })
             .await;
 
-        assert!(matches!(result, Err(LoginError::Channel(_))));
+        assert!(matches!(&result, Err(e) if e.is_channel_failure()));
         assert!(port_is_free(port));
     }
 

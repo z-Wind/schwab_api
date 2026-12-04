@@ -45,7 +45,7 @@ impl AuthRequest {
         if let Some(error) = self.error {
             let error = sanitize(&error);
             let description = sanitize(&self.error_description.unwrap_or_default());
-            return Err(Error::Token(format!(
+            return Err(Error::InvalidCallback(format!(
                 "authorization server returned error `{error}` {description}"
             )));
         }
@@ -53,14 +53,14 @@ impl AuthRequest {
         let state = self
             .state
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| Error::Token("callback is missing `state`".to_string()))?;
+            .ok_or_else(|| Error::InvalidCallback("callback is missing `state`".to_string()))?;
         if &state != csrf.secret() {
-            return Err(Error::Token("CSRF token mismatch".to_string()));
+            return Err(Error::InvalidCallback("CSRF token mismatch".to_string()));
         }
 
         self.code
             .filter(|c| !c.is_empty())
-            .ok_or_else(|| Error::Token("callback is missing `code`".to_string()))
+            .ok_or_else(|| Error::InvalidCallback("callback is missing `code`".to_string()))
     }
 }
 
@@ -125,7 +125,10 @@ mod tests {
             request(Some(""), Some("s"), None),
             request(None, Some("s"), Some("access_denied")),
         ] {
-            assert!(matches!(bad.into_code(&csrf), Err(Error::Token(_))));
+            assert!(matches!(
+                bad.into_code(&csrf),
+                Err(Error::InvalidCallback(_))
+            ));
         }
     }
 }

@@ -44,40 +44,28 @@ pub enum Rejection {
     Failed(Error),
 }
 
-/// Why a login did not complete.
-#[derive(thiserror::Error, Debug)]
-pub enum LoginError {
-    /// This channel could not complete the login. Another channel may still succeed.
-    #[error("{0}")]
-    Channel(Error),
-    /// Another channel would not help either.
-    #[error("{0}")]
-    Fatal(Error),
-}
-
-impl LoginError {
-    #[must_use]
-    pub fn into_error(self) -> Error {
-        match self {
-            Self::Channel(e) | Self::Fatal(e) => e,
-        }
-    }
-}
-
-impl From<Error> for LoginError {
-    fn from(e: Error) -> Self {
-        Self::Channel(e)
-    }
-}
-
-impl From<Rejection> for LoginError {
+impl From<Rejection> for Error {
     fn from(rejection: Rejection) -> Self {
         match rejection {
-            Rejection::Rejected(reason) => Self::Channel(Error::Token(format!(
-                "the authorization server rejected the authorization code ({reason})"
-            ))),
-            Rejection::Failed(e) => Self::Fatal(e),
+            Rejection::Rejected(reason) => Self::CodeRejected(reason),
+            Rejection::Failed(e) => e,
         }
+    }
+}
+
+impl Error {
+    /// Whether a login that ended with this error could still succeed through another
+    /// channel: the channel itself failed (no browser, port in use, timeout, bad callback,
+    /// broken terminal) or the server rejected the code it delivered.
+    ///
+    /// Any other error (the server cannot be reached, a response without a refresh token)
+    /// would be the same through any channel.
+    #[must_use]
+    pub fn is_channel_failure(&self) -> bool {
+        matches!(
+            self,
+            Self::ChannelMessenger(_) | Self::CodeRejected(_) | Self::Stdio(_)
+        )
     }
 }
 
@@ -102,13 +90,13 @@ pub trait ChannelMessenger: Sync + Send {
     /// the authorization code, and returns what `auth` made of it.
     ///
     /// A messenger may try again with a new context when the code is rejected, if the user
-    /// can do something about it. Otherwise it fails with [`LoginError::Channel`] (so another
-    /// channel can take over) or, if `auth` said logging in again is pointless,
-    /// [`LoginError::Fatal`].
+    /// can do something about it. Otherwise it fails with an error for which
+    /// [`Error::is_channel_failure`] is true, so that another channel can take over, or with
+    /// the error `auth` gave when logging in again is pointless.
     fn login<A: Authorization>(
         &self,
         auth: &A,
-    ) -> impl Future<Output = Result<A::Output, LoginError>> + Send;
+    ) -> impl Future<Output = Result<A::Output, Error>> + Send;
 }
 
 #[cfg(test)]
@@ -120,7 +108,7 @@ pub(crate) mod mock {
 
     use oauth2::CsrfToken;
 
-    use super::{AuthContext, Authorization, ChannelMessenger, LoginError, Rejection};
+    use super::{AuthContext, Authorization, ChannelMessenger, Rejection};
     use crate::Error;
 
     /// What a [`MockAuth`] answers to the next code (it accepts when nothing is scripted).
@@ -250,17 +238,15 @@ pub(crate) mod mock {
     }
 
     impl ChannelMessenger for MockMessenger {
-        async fn login<A: Authorization>(&self, auth: &A) -> Result<A::Output, LoginError> {
+        async fn login<A: Authorization>(&self, auth: &A) -> Result<A::Output, Error> {
             let context = auth.new_context();
             self.notices.lock().unwrap().push(context.notice);
 
             let step = self.script.lock().unwrap().pop_front();
             match step {
                 Some(Step::Deliver(code)) => Ok(auth.exchange(code.to_owned()).await?),
-                Some(Step::Unavailable(reason)) => {
-                    Err(Error::ChannelMessenger(reason.to_owned()).into())
-                }
-                None => Err(Error::ChannelMessenger("script exhausted".into()).into()),
+                Some(Step::Unavailable(reason)) => Err(Error::ChannelMessenger(reason.to_owned())),
+                None => Err(Error::ChannelMessenger("script exhausted".into())),
             }
         }
     }
