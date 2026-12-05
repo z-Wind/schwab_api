@@ -7,6 +7,8 @@ use crate::Number;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Instruments {
+    /// Schwab answers `{}` when nothing matches, so a missing field means no instruments.
+    #[serde(default)]
     pub instruments: Vec<InstrumentResponse>,
 }
 

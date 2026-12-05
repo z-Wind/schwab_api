@@ -5,7 +5,8 @@ pub mod market_data;
 pub mod parameter;
 pub mod trader;
 
-use reqwest::Client;
+use reqwest::{Client, RequestBuilder, Response};
+use serde::de::DeserializeOwned;
 use std::fs;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::instrument;
@@ -15,6 +16,10 @@ use crate::{error::Error, model};
 use parameter::{Market, Projection, TransactionType};
 
 /// Interacting with the Schwab API.
+///
+/// Every `get_*`/`post_*`/... method takes the access token when it builds the request, not
+/// when the request is sent. Send a request soon after building it: one built long before
+/// (the access token lives about 25 minutes) is sent with a token that may have expired.
 #[derive(Debug)]
 pub struct Api<T: Tokener> {
     pub tokener: T,
@@ -477,19 +482,116 @@ impl<T: Tokener> Api<T> {
     }
 }
 
+/// Where the raw payloads that could not be decoded are kept for debugging.
+const RAW_JSON_DIR: &str = "log";
+
+/// Longest part of an unexpected response body that goes into an error message.
+const MAX_BODY_IN_ERROR: usize = 300;
+
+/// The error document an endpoint answers with when it fails.
+trait ErrorDocument: DeserializeOwned + Into<Error> {
+    /// Names the raw payload saved when a body cannot be decoded as this document.
+    const NAME: &'static str;
+}
+
+impl ErrorDocument for model::ServiceError {
+    const NAME: &'static str = "ServiceError";
+}
+
+impl ErrorDocument for model::ErrorResponse {
+    const NAME: &'static str = "ErrorResponse";
+}
+
+/// Sends the request, logging a network failure.
+async fn send_request(req: RequestBuilder) -> Result<Response, Error> {
+    Ok(req.send().await.inspect_err(|e| {
+        tracing::error!(error = %e, "network request failed");
+    })?)
+}
+
+/// Reads the whole body of a response, logging a failure.
+async fn read_body(rsp: Response) -> Result<Vec<u8>, Error> {
+    let body = rsp.bytes().await.inspect_err(|e| {
+        tracing::error!(error = %e, "failed to buffer response payload");
+    })?;
+    Ok(body.to_vec())
+}
+
+/// Turns a response with a failure status into the error that describes it.
+///
+/// `E` is the kind of error document the endpoint answers with. A body that is not such a
+/// document (a gateway error page, say) still keeps its status in [`Error::HttpStatus`].
+async fn failure<E>(rsp: Response) -> Error
+where
+    E: ErrorDocument,
+{
+    let status = rsp.status();
+    tracing::warn!(%status, "upstream returned error status");
+
+    let body = match read_body(rsp).await {
+        Ok(body) => body,
+        Err(e) => return e,
+    };
+    match serde_json::from_slice::<E>(&body) {
+        Ok(error) => error.into(),
+        Err(e) => {
+            let text = String::from_utf8_lossy(&body);
+            save_raw_json(RAW_JSON_DIR, E::NAME, &text);
+            tracing::error!(error = %e, kind = E::NAME, "failed to decode the error response body; raw payload saved");
+            Error::HttpStatus {
+                status,
+                body: text.chars().take(MAX_BODY_IN_ERROR).collect(),
+            }
+        }
+    }
+}
+
+/// Decodes a successful response body as `T`, keeping the raw payload when it does not match.
+fn decode<T: DeserializeOwned>(model: &str, body: &[u8]) -> Result<T, Error> {
+    serde_json::from_slice(body).map_err(|e| {
+        save_raw_json(RAW_JSON_DIR, model, &String::from_utf8_lossy(body));
+        tracing::error!(
+            error = %e,
+            line = e.line(),
+            col = e.column(),
+            "schema mismatch in {model}; raw payload saved for debugging"
+        );
+        Error::Json(e)
+    })
+}
+
+/// Sends the request and decodes the answer: `T` on success, the error document `E` (see
+/// [`failure`]) otherwise.
+async fn fetch<T, E>(req: RequestBuilder, model: &str) -> Result<T, Error>
+where
+    T: DeserializeOwned,
+    E: ErrorDocument,
+{
+    let rsp = send_request(req).await?;
+    let status = rsp.status();
+    tracing::debug!(%status, "received response");
+
+    if !status.is_success() {
+        return Err(failure::<E>(rsp).await);
+    }
+    decode(model, &read_body(rsp).await?)
+}
+
+/// Keeps a payload that could not be decoded, so the schema mismatch can be investigated.
+///
+/// The payload may hold account data, so the file is private to the user (`0600` on Unix).
+/// This is best effort: a failure here is only logged.
 #[instrument(skip(json), fields(model = %model))]
 fn save_raw_json(folder: &str, model: &str, json: &str) {
+    use std::io::Write;
+
     if json.trim().is_empty() {
         tracing::warn!("JSON content is empty; skipping file save.");
         return;
     }
 
     if let Err(e) = fs::create_dir_all(folder) {
-        tracing::error!(
-            directory = %folder,
-            error = %e,
-            "Failed to create directory"
-        );
+        tracing::error!(directory = %folder, error = %e, "Failed to create directory");
         return;
     }
 
@@ -500,27 +602,34 @@ fn save_raw_json(folder: &str, model: &str, json: &str) {
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());
+    let file_path = std::path::Path::new(folder).join(format!("error_{model}_{timestamp}.json"));
 
-    let file_name = format!("error_{model}_{timestamp}.json");
-    let file_path = std::path::Path::new(folder).join(file_name);
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
 
-    if let Err(e) = fs::write(&file_path, formatted_json) {
-        tracing::error!(
+    match options
+        .open(&file_path)
+        .and_then(|mut file| file.write_all(formatted_json.as_bytes()))
+    {
+        Ok(()) => tracing::debug!(path = %file_path.display(), "Error JSON saved successfully"),
+        Err(e) => tracing::error!(
             path = %file_path.display(),
             error = %e,
             "Failed to save error JSON file"
-        );
-    } else {
-        tracing::debug!(
-            path = %file_path.display(),
-            "Error JSON saved successfully"
-        );
+        ),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::path::PathBuf;
     use tempfile::tempdir;
@@ -580,6 +689,43 @@ mod tests {
         Api::new(token_checker, client).await.unwrap()
     }
 
+    /// A futures symbol that is valid on `today`, so the tests do not rot as contracts expire.
+    ///
+    /// E-mini S&P 500 expires on the third Friday of March (H), June (M), September (U) and
+    /// December (Z). The contract of the next quarterly month that has not started yet is
+    /// always still trading.
+    fn e_mini_sp500_symbol(today: chrono::NaiveDate) -> String {
+        use chrono::Datelike;
+
+        let (mut year, mut month) = (today.year(), today.month() + 1);
+        while month % 3 != 0 {
+            month += 1;
+        }
+        if month > 12 {
+            year += 1;
+            month -= 12;
+        }
+        let code = match month {
+            3 => 'H',
+            6 => 'M',
+            9 => 'U',
+            _ => 'Z',
+        };
+        format!("/ES{code}{:02}", year % 100)
+    }
+
+    #[test]
+    fn test_e_mini_sp500_symbol_follows_the_date() {
+        let symbol =
+            |y, m, d| e_mini_sp500_symbol(chrono::NaiveDate::from_ymd_opt(y, m, d).unwrap());
+
+        assert_eq!(symbol(2026, 12, 5), "/ESH27");
+        assert_eq!(symbol(2026, 11, 20), "/ESZ26");
+        assert_eq!(symbol(2026, 2, 28), "/ESH26");
+        assert_eq!(symbol(2026, 3, 1), "/ESM26");
+        assert_eq!(symbol(2026, 9, 30), "/ESZ26");
+    }
+
     #[cfg_attr(
         not(feature = "test_online"),
         ignore = r#"Without the "test_online" feature enabled, to activate it, corresponding SCHWAB_API_KEY, SCHWAB_SECRET and SCHWAB_CALLBACK_URL need to be provided in the environment."#
@@ -599,7 +745,7 @@ mod tests {
                 // FUTURE
                 // https://help.streetsmart.schwab.com/edge/1.68/Content/Futures%20Symbols.htm
                 // '/' + 'root symbol' + 'month code' + 'year code'
-                "/ESZ24".into(),
+                e_mini_sp500_symbol(chrono::Utc::now().date_naive()),
                 // FUTURE_OPTION #unsupported
                 //"ESZ24.CME".into(),
                 // INDEX
@@ -795,6 +941,61 @@ mod tests {
         ignore = r#"Without the "test_online" feature enabled, to activate it, corresponding SCHWAB_API_KEY, SCHWAB_SECRET and SCHWAB_CALLBACK_URL need to be provided in the environment."#
     )]
     #[test(tokio::test)]
+    async fn test_get_instrument_unknown_cusip_is_an_error() {
+        let api = client().await;
+        let req = api.get_instrument("000000000".into()).await.unwrap();
+
+        let err = req.send().await.unwrap_err();
+
+        tracing::info!(%err, ?err, "unknown CUSIP");
+        // No result: `Quote` with the CUSIP as invalid; or an error document from Schwab.
+        assert!(
+            matches!(err, Error::Quote(_) | Error::Response(_)),
+            "{err:?}"
+        );
+    }
+
+    #[cfg_attr(
+        not(feature = "test_online"),
+        ignore = r#"Without the "test_online" feature enabled, to activate it, corresponding SCHWAB_API_KEY, SCHWAB_SECRET and SCHWAB_CALLBACK_URL need to be provided in the environment."#
+    )]
+    #[test(tokio::test)]
+    async fn test_get_account_order_unknown_order_is_a_service_error() {
+        let api = client().await;
+        let req = api
+            .get_account_order(account_number().await, 1)
+            .await
+            .unwrap();
+
+        let err = req.send().await.unwrap_err();
+
+        tracing::info!(%err, ?err, "unknown order");
+        assert!(matches!(err, Error::Service(_)), "{err:?}");
+    }
+
+    #[cfg_attr(
+        not(feature = "test_online"),
+        ignore = r#"Without the "test_online" feature enabled, to activate it, corresponding SCHWAB_API_KEY, SCHWAB_SECRET and SCHWAB_CALLBACK_URL need to be provided in the environment."#
+    )]
+    #[test(tokio::test)]
+    async fn test_get_instruments_without_a_match_is_empty() {
+        let api = client().await;
+        let req = api
+            .get_instruments("???".into(), Projection::SymbolSearch)
+            .await
+            .unwrap();
+
+        // Schwab answers `{}` when nothing matches.
+        let rsp = req.send().await.unwrap();
+
+        assert!(rsp.instruments.is_empty(), "{rsp:?}");
+    }
+
+    #[cfg_attr(
+        not(feature = "test_online"),
+        ignore = r#"Without the "test_online" feature enabled, to activate it, corresponding SCHWAB_API_KEY, SCHWAB_SECRET and SCHWAB_CALLBACK_URL need to be provided in the environment."#
+    )]
+    #[test(tokio::test)]
     async fn test_get_account_numbers() {
         let api = client().await;
         let req = api.get_account_numbers().await.unwrap();
@@ -899,8 +1100,8 @@ mod tests {
             symbol: "VEA".to_string(),
         };
         let quantity = to_number(1.0);
-        let price = to_number(10.0);
-        let modified_price = to_number(11.0);
+        let price = to_number(8.0);
+        let modified_price = to_number(9.0);
 
         // preview
         let order_preview =
@@ -1229,5 +1430,67 @@ mod tests {
         });
 
         assert!(found, "Invalid JSON should still be saved as raw text");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_save_raw_json_is_private_to_the_user() {
+        let dir = tempdir().unwrap();
+        save_raw_json(dir.path().to_str().unwrap(), "private", r#"{"a":1}"#);
+
+        let entry = fs::read_dir(dir.path()).unwrap().next().unwrap().unwrap();
+        let mode = entry.metadata().unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    async fn fetch_from(server: &mockito::ServerGuard) -> Result<model::AccountNumbers, Error> {
+        fetch::<_, model::ServiceError>(
+            Client::new().get(format!("{}/x", server.url())),
+            "AccountNumbers",
+        )
+        .await
+    }
+
+    #[test(tokio::test)]
+    async fn test_a_failure_status_without_an_error_document_is_kept() {
+        let mut server = mockito::Server::new_async().await;
+        // An empty body: nothing to decode and nothing worth saving.
+        let _m = server
+            .mock("GET", "/x")
+            .with_status(502)
+            .create_async()
+            .await;
+
+        let err = fetch_from(&server).await.unwrap_err();
+
+        assert!(
+            matches!(&err, Error::HttpStatus { status, .. } if status.as_u16() == 502),
+            "{err}"
+        );
+    }
+
+    #[test(tokio::test)]
+    async fn test_a_failure_status_with_an_error_document_is_decoded() {
+        let mut server = mockito::Server::new_async().await;
+        let _m = server
+            .mock("GET", "/x")
+            .with_status(401)
+            .with_body(r#"{"message":"Unauthorized"}"#)
+            .create_async()
+            .await;
+
+        let err = fetch_from(&server).await.unwrap_err();
+
+        assert!(
+            matches!(&err, Error::Service(e) if e.message.as_deref() == Some("Unauthorized")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_instruments_without_a_match_decode_as_empty() {
+        let rsp: model::Instruments = serde_json::from_str("{}").unwrap();
+
+        assert!(rsp.instruments.is_empty());
     }
 }

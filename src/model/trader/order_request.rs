@@ -294,6 +294,11 @@ impl TryFrom<AccountsInstrument> for InstrumentRequest {
             AccountsInstrument::Equity(x) => Ok(Self::Equity {
                 symbol: x.accounts_base_instrument.symbol,
             }),
+            // Schwab reports ETF holdings (e.g. VEA) as collective investments, and they are
+            // ordered as equities.
+            AccountsInstrument::CollectiveInvestment(x) => Ok(Self::Equity {
+                symbol: x.accounts_base_instrument.symbol,
+            }),
             AccountsInstrument::Option(x) => Ok(Self::Option {
                 symbol: x.accounts_base_instrument.symbol,
             }),
@@ -330,7 +335,9 @@ mod tests {
     use serde_json::json;
     use test_log::test;
 
-    use crate::model::trader::accounts::{AccountEquity, AccountMutualFund, AccountOption};
+    use crate::model::trader::accounts::{
+        AccountCollectiveInvestment, AccountEquity, AccountMutualFund, AccountOption,
+    };
     use crate::to_number;
 
     use super::*;
@@ -833,6 +840,11 @@ mod tests {
         assert!(matches!(
             InstrumentRequest::try_from(option),
             Ok(InstrumentRequest::Option { .. })
+        ));
+        let etf = AccountsInstrument::CollectiveInvestment(AccountCollectiveInvestment::default());
+        assert!(matches!(
+            InstrumentRequest::try_from(etf),
+            Ok(InstrumentRequest::Equity { .. })
         ));
         let fund = AccountsInstrument::MutualFund(AccountMutualFund::default());
         let err = InstrumentRequest::try_from(fund).unwrap_err();

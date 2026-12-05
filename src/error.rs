@@ -46,6 +46,25 @@ pub enum Error {
     Response(crate::model::ErrorResponse),
     #[error("Service error: {0}")]
     Service(crate::model::ServiceError),
+    /// A failure status whose body is not one of Schwab's error documents (a gateway error
+    /// page, an empty body, ...).
+    #[error("Unexpected HTTP {status} response: {body}")]
+    HttpStatus {
+        status: reqwest::StatusCode,
+        body: String,
+    },
     #[error("Conversion error: {0}")]
     Conversion(String),
+}
+
+impl From<crate::model::ServiceError> for Error {
+    fn from(error: crate::model::ServiceError) -> Self {
+        Self::Service(error)
+    }
+}
+
+impl From<crate::model::ErrorResponse> for Error {
+    fn from(error: crate::model::ErrorResponse) -> Self {
+        Self::Response(error)
+    }
 }

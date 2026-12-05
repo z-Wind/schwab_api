@@ -6,7 +6,7 @@ use tracing::instrument;
 
 use super::endpoints;
 use super::parameter::{Status, TransactionType};
-use super::save_raw_json;
+use super::{failure, fetch, send_request};
 use crate::api::Error;
 use crate::model;
 
@@ -38,41 +38,8 @@ impl GetAccountNumbersRequest {
     pub async fn send(self) -> Result<model::AccountNumbers, Error> {
         tracing::debug!("sending account numbers request");
 
-        let req = self.build();
-        let rsp = req.send().await.inspect_err(|e| {
-            tracing::error!(error = %e, "network request failed");
-        })?;
-
-        let status = rsp.status();
-        tracing::debug!(%status, "received response");
-
-        let body_bytes = rsp.bytes().await.inspect_err(|e| {
-            tracing::error!(error = %e, "failed to buffer response payload");
-        })?;
-
-        if !status.is_success() {
-            tracing::warn!(%status, "upstream returned error status");
-
-            let error_response = serde_json::from_slice(&body_bytes).inspect_err(|e| {
-                let body_text = String::from_utf8_lossy(&body_bytes);
-                save_raw_json("log", "ServiceError", &body_text);
-                tracing::error!(error = %e, "failed to decode service error response body; raw payload saved"); 
-            })?;
-
-            return Err(Error::Service(error_response));
-        }
-
-        let account_numbers = serde_json::from_slice(&body_bytes).inspect_err(|e| {
-            let body_text = String::from_utf8_lossy(&body_bytes);
-            save_raw_json("log", "AccountNumbers", &body_text);
-
-            tracing::error!(
-                error = %e,
-                line = %e.line(),
-                col = %e.column(),
-                "schema mismatch in AccountNumbers; raw payload saved for debugging"
-            );
-        })?;
+        let account_numbers =
+            fetch::<_, model::ServiceError>(self.build(), "AccountNumbers").await?;
 
         tracing::info!("account numbers retrieved successfully");
         Ok(account_numbers)
@@ -133,41 +100,7 @@ impl GetAccountsRequest {
     pub async fn send(self) -> Result<model::Accounts, Error> {
         tracing::debug!("sending accounts request");
 
-        let req = self.build();
-        let rsp = req.send().await.inspect_err(|e| {
-            tracing::error!(error = %e, "network request failed");
-        })?;
-
-        let status = rsp.status();
-        tracing::debug!(%status, "received response");
-
-        let body_bytes = rsp.bytes().await.inspect_err(|e| {
-            tracing::error!(error = %e, "failed to buffer response payload");
-        })?;
-
-        if !status.is_success() {
-            tracing::warn!(%status, "upstream returned error status");
-
-            let error_response = serde_json::from_slice(&body_bytes).inspect_err(|e| {
-                let body_text = String::from_utf8_lossy(&body_bytes);
-                save_raw_json("log", "ServiceError", &body_text);
-                tracing::error!(error = %e, "failed to decode service error response body; raw payload saved"); 
-            })?;
-
-            return Err(Error::Service(error_response));
-        }
-
-        let accounts = serde_json::from_slice(&body_bytes).inspect_err(|e| {
-            let body_text = String::from_utf8_lossy(&body_bytes);
-            save_raw_json("log", "Accounts", &body_text);
-
-            tracing::error!(
-                error = %e,
-                line = %e.line(),
-                col = %e.column(),
-                "schema mismatch in Accounts; raw payload saved for debugging"
-            );
-        })?;
+        let accounts = fetch::<_, model::ServiceError>(self.build(), "Accounts").await?;
 
         tracing::info!("accounts retrieved successfully");
         Ok(accounts)
@@ -238,41 +171,7 @@ impl GetAccountRequest {
     pub async fn send(self) -> Result<model::Account, Error> {
         tracing::debug!("sending account request");
 
-        let req = self.build();
-        let rsp = req.send().await.inspect_err(|e| {
-            tracing::error!(error = %e, "network request failed");
-        })?;
-
-        let status = rsp.status();
-        tracing::debug!(%status, "received response");
-
-        let body_bytes = rsp.bytes().await.inspect_err(|e| {
-            tracing::error!(error = %e, "failed to buffer response payload");
-        })?;
-
-        if !status.is_success() {
-            tracing::warn!(%status, "upstream returned error status");
-
-            let error_response = serde_json::from_slice(&body_bytes).inspect_err(|e| {
-                let body_text = String::from_utf8_lossy(&body_bytes);
-                save_raw_json("log", "ServiceError", &body_text);
-                tracing::error!(error = %e, "failed to decode service error response body; raw payload saved"); 
-            })?;
-
-            return Err(Error::Service(error_response));
-        }
-
-        let account = serde_json::from_slice(&body_bytes).inspect_err(|e| {
-            let body_text = String::from_utf8_lossy(&body_bytes);
-            save_raw_json("log", "Account", &body_text);
-
-            tracing::error!(
-                error = %e,
-                line = %e.line(),
-                col = %e.column(),
-                "schema mismatch in Account; raw payload saved for debugging"
-            );
-        })?;
+        let account = fetch::<_, model::ServiceError>(self.build(), "Account").await?;
 
         tracing::info!("account retrieved successfully");
         Ok(account)
@@ -386,41 +285,7 @@ impl GetAccountOrdersRequest {
     pub async fn send(self) -> Result<Vec<model::Order>, Error> {
         tracing::debug!("sending account orders request");
 
-        let req = self.build();
-        let rsp = req.send().await.inspect_err(|e| {
-            tracing::error!(error = %e, "network request failed");
-        })?;
-
-        let status = rsp.status();
-        tracing::debug!(%status, "received response");
-
-        let body_bytes = rsp.bytes().await.inspect_err(|e| {
-            tracing::error!(error = %e, "failed to buffer response payload");
-        })?;
-
-        if !status.is_success() {
-            tracing::warn!(%status, "upstream returned error status");
-
-            let error_response = serde_json::from_slice(&body_bytes).inspect_err(|e| {
-                let body_text = String::from_utf8_lossy(&body_bytes);
-                save_raw_json("log", "ServiceError", &body_text);
-                tracing::error!(error = %e, "failed to decode service error response body; raw payload saved"); 
-            })?;
-
-            return Err(Error::Service(error_response));
-        }
-
-        let orders: Vec<_> = serde_json::from_slice(&body_bytes).inspect_err(|e| {
-            let body_text = String::from_utf8_lossy(&body_bytes);
-            save_raw_json("log", "Orders", &body_text);
-
-            tracing::error!(
-                error = %e,
-                line = %e.line(),
-                col = %e.column(),
-                "schema mismatch in Orders; raw payload saved for debugging"
-            );
-        })?;
+        let orders: Vec<_> = fetch::<_, model::ServiceError>(self.build(), "Orders").await?;
 
         tracing::info!(
             order_count = orders.len(),
@@ -475,10 +340,7 @@ impl PostAccountOrderRequest {
     pub async fn send(self) -> Result<Option<i64>, Error> {
         tracing::debug!("sending post order request");
 
-        let req = self.build();
-        let rsp = req.send().await.inspect_err(|e| {
-            tracing::error!(error = %e, "network request failed");
-        })?;
+        let rsp = send_request(self.build()).await?;
 
         let status = rsp.status();
         tracing::debug!(%status, "received response");
@@ -497,17 +359,7 @@ impl PostAccountOrderRequest {
 
         tracing::warn!(%status, "order creation failed");
 
-        let body_bytes = rsp.bytes().await.inspect_err(|e| {
-            tracing::error!(error = %e, "failed to buffer response payload");
-        })?;
-
-        let error_response = serde_json::from_slice(&body_bytes).inspect_err(|e| {
-            let body_text = String::from_utf8_lossy(&body_bytes);
-                save_raw_json("log", "ServiceError", &body_text);
-                tracing::error!(error = %e, "failed to decode service error response body; raw payload saved"); 
-            })?;
-
-        return Err(Error::Service(error_response));
+        Err(failure::<model::ServiceError>(rsp).await)
     }
 }
 
@@ -571,41 +423,7 @@ impl GetAccountOrderRequest {
     pub async fn send(self) -> Result<model::Order, Error> {
         tracing::debug!("sending get account order request");
 
-        let req = self.build();
-        let rsp = req.send().await.inspect_err(|e| {
-            tracing::error!(error = %e, "network request failed");
-        })?;
-
-        let status = rsp.status();
-        tracing::debug!(%status, "received response");
-
-        let body_bytes = rsp.bytes().await.inspect_err(|e| {
-            tracing::error!(error = %e, "failed to buffer response payload");
-        })?;
-
-        if !status.is_success() {
-            tracing::warn!(%status, "upstream returned error status");
-
-            let error_response = serde_json::from_slice(&body_bytes).inspect_err(|e| {
-                let body_text = String::from_utf8_lossy(&body_bytes);
-                save_raw_json("log", "ServiceError", &body_text);
-                tracing::error!(error = %e, "failed to decode service error response body; raw payload saved"); 
-            })?;
-
-            return Err(Error::Service(error_response));
-        }
-
-        let order = serde_json::from_slice(&body_bytes).inspect_err(|e| {
-            let body_text = String::from_utf8_lossy(&body_bytes);
-            save_raw_json("log", "Order", &body_text);
-
-            tracing::error!(
-                error = %e,
-                line = %e.line(),
-                col = %e.column(),
-                "schema mismatch in Order; raw payload saved for debugging"
-            );
-        })?;
+        let order = fetch::<_, model::ServiceError>(self.build(), "Order").await?;
 
         tracing::info!("order retrieved successfully");
         Ok(order)
@@ -662,10 +480,7 @@ impl DeleteAccountOrderRequest {
     pub async fn send(self) -> Result<(), Error> {
         tracing::debug!("sending delete order request");
 
-        let req = self.build();
-        let rsp = req.send().await.inspect_err(|e| {
-            tracing::error!(error = %e, "network request failed");
-        })?;
+        let rsp = send_request(self.build()).await?;
 
         let status = rsp.status();
         tracing::debug!(%status, "received response");
@@ -677,17 +492,7 @@ impl DeleteAccountOrderRequest {
 
         tracing::warn!(%status, "order deletion failed");
 
-        let body_bytes = rsp.bytes().await.inspect_err(|e| {
-            tracing::error!(error = %e, "failed to buffer response payload");
-        })?;
-
-        let error_response = serde_json::from_slice(&body_bytes).inspect_err(|e| {
-                let body_text = String::from_utf8_lossy(&body_bytes);
-                save_raw_json("log", "ServiceError", &body_text);
-                tracing::error!(error = %e, "failed to decode service error response body; raw payload saved"); 
-            })?;
-
-        Err(Error::Service(error_response))
+        Err(failure::<model::ServiceError>(rsp).await)
     }
 }
 
@@ -750,10 +555,7 @@ impl PutAccountOrderRequest {
     pub async fn send(self) -> Result<Option<i64>, Error> {
         tracing::debug!("sending put order request");
 
-        let req = self.build();
-        let rsp = req.send().await.inspect_err(|e| {
-            tracing::error!(error = %e, "network request failed");
-        })?;
+        let rsp = send_request(self.build()).await?;
 
         let status = rsp.status();
         tracing::debug!(%status, "received response");
@@ -772,17 +574,7 @@ impl PutAccountOrderRequest {
 
         tracing::warn!(%status, "order update failed");
 
-        let body_bytes = rsp.bytes().await.inspect_err(|e| {
-            tracing::error!(error = %e, "failed to buffer response payload");
-        })?;
-
-        let error_response = serde_json::from_slice(&body_bytes).inspect_err(|e| {
-                let body_text = String::from_utf8_lossy(&body_bytes);
-                save_raw_json("log", "ServiceError", &body_text);
-                tracing::error!(error = %e, "failed to decode service error response body; raw payload saved"); 
-            })?;
-
-        Err(Error::Service(error_response))
+        Err(failure::<model::ServiceError>(rsp).await)
     }
 }
 
@@ -886,41 +678,7 @@ impl GetAccountsOrdersRequest {
     pub async fn send(self) -> Result<Vec<model::Order>, Error> {
         tracing::debug!("sending accounts orders request");
 
-        let req = self.build();
-        let rsp = req.send().await.inspect_err(|e| {
-            tracing::error!(error = %e, "network request failed");
-        })?;
-
-        let status = rsp.status();
-        tracing::debug!(%status, "received response");
-
-        let body_bytes = rsp.bytes().await.inspect_err(|e| {
-            tracing::error!(error = %e, "failed to buffer response payload");
-        })?;
-
-        if !status.is_success() {
-            tracing::warn!(%status, "upstream returned error status");
-
-            let error_response = serde_json::from_slice(&body_bytes).inspect_err(|e| {
-                let body_text = String::from_utf8_lossy(&body_bytes);
-                save_raw_json("log", "ServiceError", &body_text);
-                tracing::error!(error = %e, "failed to decode service error response body; raw payload saved"); 
-            })?;
-
-            return Err(Error::Service(error_response));
-        }
-
-        let orders: Vec<_> = serde_json::from_slice(&body_bytes).inspect_err(|e| {
-            let body_text = String::from_utf8_lossy(&body_bytes);
-            save_raw_json("log", "Orders", &body_text);
-
-            tracing::error!(
-                error = %e,
-                line = %e.line(),
-                col = %e.column(),
-                "schema mismatch in Orders; raw payload saved for debugging"
-            );
-        })?;
+        let orders: Vec<_> = fetch::<_, model::ServiceError>(self.build(), "Orders").await?;
 
         tracing::info!(
             order_count = orders.len(),
@@ -975,41 +733,7 @@ impl PostAccountPreviewOrderRequest {
     pub async fn send(self) -> Result<model::PreviewOrder, Error> {
         tracing::debug!("sending preview order request");
 
-        let req = self.build();
-        let rsp = req.send().await.inspect_err(|e| {
-            tracing::error!(error = %e, "network request failed");
-        })?;
-
-        let status = rsp.status();
-        tracing::debug!(%status, "received response");
-
-        let body_bytes = rsp.bytes().await.inspect_err(|e| {
-            tracing::error!(error = %e, "failed to buffer response payload");
-        })?;
-
-        if !status.is_success() {
-            tracing::warn!(%status, "upstream returned error status");
-
-            let error_response = serde_json::from_slice(&body_bytes).inspect_err(|e| {
-                let body_text = String::from_utf8_lossy(&body_bytes);
-                save_raw_json("log", "ServiceError", &body_text);
-                tracing::error!(error = %e, "failed to decode service error response body; raw payload saved"); 
-            })?;
-
-            return Err(Error::Service(error_response));
-        }
-
-        let preview_order = serde_json::from_slice(&body_bytes).inspect_err(|e| {
-            let body_text = String::from_utf8_lossy(&body_bytes);
-            save_raw_json("log", "PreviewOrder", &body_text);
-
-            tracing::error!(
-                error = %e,
-                line = %e.line(),
-                col = %e.column(),
-                "schema mismatch in PreviewOrder; raw payload saved for debugging"
-            );
-        })?;
+        let preview_order = fetch::<_, model::ServiceError>(self.build(), "PreviewOrder").await?;
 
         tracing::info!("preview order retrieved successfully");
         Ok(preview_order)
@@ -1108,41 +832,8 @@ impl GetAccountTransactions {
     pub async fn send(self) -> Result<Vec<model::Transaction>, Error> {
         tracing::debug!("sending account transactions request");
 
-        let req = self.build();
-        let rsp = req.send().await.inspect_err(|e| {
-            tracing::error!(error = %e, "network request failed");
-        })?;
-
-        let status = rsp.status();
-        tracing::debug!(%status, "received response");
-
-        let body_bytes = rsp.bytes().await.inspect_err(|e| {
-            tracing::error!(error = %e, "failed to buffer response payload");
-        })?;
-
-        if !status.is_success() {
-            tracing::warn!(%status, "upstream returned error status");
-
-            let error_response = serde_json::from_slice(&body_bytes).inspect_err(|e| {
-                let body_text = String::from_utf8_lossy(&body_bytes);
-                save_raw_json("log", "ServiceError", &body_text);
-                tracing::error!(error = %e, "failed to decode service error response body; raw payload saved"); 
-            })?;
-
-            return Err(Error::Service(error_response));
-        }
-
-        let transactions: Vec<_> = serde_json::from_slice(&body_bytes).inspect_err(|e| {
-            let body_text = String::from_utf8_lossy(&body_bytes);
-            save_raw_json("log", "Transactions", &body_text);
-
-            tracing::error!(
-                error = %e,
-                line = %e.line(),
-                col = %e.column(),
-                "schema mismatch in Transactions; raw payload saved for debugging"
-            );
-        })?;
+        let transactions: Vec<_> =
+            fetch::<_, model::ServiceError>(self.build(), "Transactions").await?;
 
         tracing::info!(
             transaction_count = transactions.len(),
@@ -1202,41 +893,7 @@ impl GetAccountTransaction {
     pub async fn send(self) -> Result<model::Transaction, Error> {
         tracing::debug!("sending get account transaction request");
 
-        let req = self.build();
-        let rsp = req.send().await.inspect_err(|e| {
-            tracing::error!(error = %e, "network request failed");
-        })?;
-
-        let status = rsp.status();
-        tracing::debug!(%status, "received response");
-
-        let body_bytes = rsp.bytes().await.inspect_err(|e| {
-            tracing::error!(error = %e, "failed to buffer response payload");
-        })?;
-
-        if !status.is_success() {
-            tracing::warn!(%status, "upstream returned error status");
-
-            let error_response = serde_json::from_slice(&body_bytes).inspect_err(|e| {
-                let body_text = String::from_utf8_lossy(&body_bytes);
-                save_raw_json("log", "ServiceError", &body_text);
-                tracing::error!(error = %e, "failed to decode service error response body; raw payload saved"); 
-            })?;
-
-            return Err(Error::Service(error_response));
-        }
-
-        let transaction = serde_json::from_slice(&body_bytes).inspect_err(|e| {
-            let body_text = String::from_utf8_lossy(&body_bytes);
-            save_raw_json("log", "Transaction", &body_text);
-
-            tracing::error!(
-                error = %e,
-                line = %e.line(),
-                col = %e.column(),
-                "schema mismatch in Transaction; raw payload saved for debugging"
-            );
-        })?;
+        let transaction = fetch::<_, model::ServiceError>(self.build(), "Transaction").await?;
 
         tracing::info!("transaction retrieved successfully");
         Ok(transaction)
@@ -1270,41 +927,8 @@ impl GetUserPreferenceRequest {
     pub async fn send(self) -> Result<model::UserPreferences, Error> {
         tracing::debug!("sending user preference request");
 
-        let req = self.build();
-        let rsp = req.send().await.inspect_err(|e| {
-            tracing::error!(error = %e, "network request failed");
-        })?;
-
-        let status = rsp.status();
-        tracing::debug!(%status, "received response");
-
-        let body_bytes = rsp.bytes().await.inspect_err(|e| {
-            tracing::error!(error = %e, "failed to buffer response payload");
-        })?;
-
-        if !status.is_success() {
-            tracing::warn!(%status, "upstream returned error status");
-
-            let error_response = serde_json::from_slice(&body_bytes).inspect_err(|e| {
-                let body_text = String::from_utf8_lossy(&body_bytes);
-                save_raw_json("log", "ServiceError", &body_text);
-                tracing::error!(error = %e, "failed to decode service error response body; raw payload saved"); 
-            })?;
-
-            return Err(Error::Service(error_response));
-        }
-
-        let user_preferences = serde_json::from_slice(&body_bytes).inspect_err(|e| {
-            let body_text = String::from_utf8_lossy(&body_bytes);
-            save_raw_json("log", "UserPreferences", &body_text);
-
-            tracing::error!(
-                error = %e,
-                line = %e.line(),
-                col = %e.column(),
-                "schema mismatch in UserPreferences; raw payload saved for debugging"
-            );
-        })?;
+        let user_preferences =
+            fetch::<_, model::ServiceError>(self.build(), "UserPreferences").await?;
 
         tracing::info!("user preferences retrieved successfully");
         Ok(user_preferences)
