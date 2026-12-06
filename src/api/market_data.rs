@@ -15,6 +15,27 @@ use crate::api::Error;
 use crate::{Number, model};
 
 /// Get Quotes by list of symbols.
+/// Schwab answers a symbol it does not know with a `404` that has no body at all.
+///
+/// Only that exact case becomes [`Error::Quote`]: a `404` with a body is some other failure and
+/// keeps the error that describes it. This is not done in `fetch`, because for the account and
+/// order endpoints an empty `404` does not mean that a symbol is unknown.
+fn unknown_symbol(error: Error, symbol: &str) -> Error {
+    match error {
+        Error::HttpStatus { status, body }
+            if status == reqwest::StatusCode::NOT_FOUND && body.is_empty() =>
+        {
+            tracing::warn!(%symbol, "the symbol is not known to Schwab");
+            Error::Quote(model::QuoteError {
+                invalid_symbols: Some(vec![symbol.to_string()]),
+                invalid_cusips: None,
+                invalid_ssids: None,
+            })
+        }
+        other => other,
+    }
+}
+
 #[derive(Debug)]
 pub struct GetQuotesRequest {
     req: RequestBuilder,
@@ -202,7 +223,9 @@ impl GetQuoteRequest {
         let symbol = self.symbol.clone();
 
         let mut map: model::QuoteResponseMap =
-            fetch::<_, model::ErrorResponse>(self.build(), "QuoteResponseMap").await?;
+            fetch::<_, model::ErrorResponse>(self.build(), "QuoteResponseMap")
+                .await
+                .map_err(|e| unknown_symbol(e, &symbol))?;
 
         if let Some(e) = map.errors {
             return Err(Error::Quote(e));
@@ -508,7 +531,10 @@ impl GetOptionChainsRequest {
     pub async fn send(self) -> Result<model::OptionChain, Error> {
         tracing::debug!("sending option chains request");
 
-        let option_chain = fetch::<_, model::ErrorResponse>(self.build(), "OptionChain").await?;
+        let symbol = self.symbol.clone();
+        let option_chain = fetch::<_, model::ErrorResponse>(self.build(), "OptionChain")
+            .await
+            .map_err(|e| unknown_symbol(e, &symbol))?;
 
         tracing::info!("option chain retrieved successfully");
         Ok(option_chain)
@@ -545,8 +571,10 @@ impl GetOptionExpirationChainRequest {
     pub async fn send(self) -> Result<model::ExpirationChain, Error> {
         tracing::debug!("sending option expiration chain request");
 
-        let expiration_chain =
-            fetch::<_, model::ErrorResponse>(self.build(), "ExpirationChain").await?;
+        let symbol = self.symbol.clone();
+        let expiration_chain = fetch::<_, model::ErrorResponse>(self.build(), "ExpirationChain")
+            .await
+            .map_err(|e| unknown_symbol(e, &symbol))?;
 
         tracing::info!("expiration chain retrieved successfully");
         Ok(expiration_chain)
@@ -766,7 +794,10 @@ impl GetPriceHistoryRequest {
     pub async fn send(self) -> Result<model::CandleList, Error> {
         tracing::debug!("sending price history request");
 
-        let candle_list = fetch::<_, model::ErrorResponse>(self.build(), "CandleList").await?;
+        let symbol = self.symbol.clone();
+        let candle_list = fetch::<_, model::ErrorResponse>(self.build(), "CandleList")
+            .await
+            .map_err(|e| unknown_symbol(e, &symbol))?;
 
         tracing::info!("price history retrieved successfully");
         Ok(candle_list)
@@ -1447,6 +1478,97 @@ mod tests {
             model::QuoteResponse::Equity(x) => assert_eq!(x.symbol, symbol),
             x => panic!("{x:?} is not Equity"),
         }
+    }
+
+    #[test(tokio::test)]
+    async fn test_an_unknown_symbol_answered_with_an_empty_404_is_a_quote_error() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("GET", "/0050.TW/quotes")
+            .with_status(404)
+            .create_async()
+            .await;
+        let symbol = "0050.TW".to_string();
+        let req = Client::new().get(format!(
+            "{}{}",
+            server.url(),
+            GetQuoteRequest::endpoint(symbol.clone()).url_endpoint()
+        ));
+
+        let err = GetQuoteRequest::new_with(req, symbol)
+            .send()
+            .await
+            .unwrap_err();
+
+        mock.assert_async().await;
+        match err {
+            Error::Quote(model::QuoteError {
+                invalid_symbols: Some(e),
+                ..
+            }) => assert_eq!(e, vec!["0050.TW"]),
+            x => panic!("{x:?} is not QuoteError"),
+        }
+    }
+
+    #[test(tokio::test)]
+    async fn test_a_404_with_a_body_is_not_an_unknown_symbol() {
+        let mut server = mockito::Server::new_async().await;
+        let _mock = server
+            .mock("GET", "/0050.TW/quotes")
+            .with_status(404)
+            .with_body("<html>Not Found</html>")
+            .create_async()
+            .await;
+        let symbol = "0050.TW".to_string();
+        let req = Client::new().get(format!(
+            "{}{}",
+            server.url(),
+            GetQuoteRequest::endpoint(symbol.clone()).url_endpoint()
+        ));
+
+        let err = GetQuoteRequest::new_with(req, symbol)
+            .send()
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(&err, Error::HttpStatus { status, body } if status.as_u16() == 404 && !body.is_empty()),
+            "{err}"
+        );
+    }
+
+    #[test(tokio::test)]
+    async fn test_every_single_symbol_endpoint_reports_an_unknown_symbol() {
+        let mut server = mockito::Server::new_async().await;
+        let _mock = server
+            .mock("GET", mockito::Matcher::Any)
+            .with_status(404)
+            .expect_at_least(3)
+            .create_async()
+            .await;
+        let client = Client::new();
+        let get = || client.get(server.url());
+        let symbol = || "0050.TW".to_string();
+        let is_unknown = |e: Error| matches!(&e, Error::Quote(model::QuoteError { invalid_symbols: Some(s), .. }) if s == &["0050.TW"]);
+
+        assert!(is_unknown(
+            GetOptionChainsRequest::new_with(get(), symbol())
+                .send()
+                .await
+                .unwrap_err()
+        ));
+        assert!(is_unknown(
+            GetOptionExpirationChainRequest::new_with(get(), symbol())
+                .send()
+                .await
+                .unwrap_err()
+        ));
+        assert!(is_unknown(
+            GetPriceHistoryRequest::new_with(get(), symbol())
+                .send()
+                .await
+                .unwrap_err()
+        ));
     }
 
     #[test(tokio::test)]

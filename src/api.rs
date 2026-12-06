@@ -534,6 +534,14 @@ where
         Ok(body) => body,
         Err(e) => return e,
     };
+    // Some failures (an unknown symbol is a `404`) come without any body: there is nothing to
+    // decode, nothing worth saving, and nothing wrong with the response.
+    if body.trim_ascii().is_empty() {
+        return Error::HttpStatus {
+            status,
+            body: String::new(),
+        };
+    }
     match serde_json::from_slice::<E>(&body) {
         Ok(error) => error.into(),
         Err(e) => {
