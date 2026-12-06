@@ -12,7 +12,7 @@
 //!
 //! ## Example
 //! ```no_run
-//! use std::path::PathBuf;
+//! use std::{path::PathBuf, time::Duration};
 //! use reqwest::Client;
 //!
 //! use schwab_api::api;
@@ -29,7 +29,12 @@
 //!         .join("Schwab-rust.json");
 //!     let certs_dir = PathBuf::from("your_certs_dir");
 //!
-//!     let client = Client::new();
+//!     // Without a timeout, a connection that hangs would block forever.
+//!     let client = Client::builder()
+//!         .connect_timeout(Duration::from_secs(10))
+//!         .timeout(Duration::from_secs(30))
+//!         .build()
+//!         .unwrap();
 //!     let token_checker = TokenChecker::new_with_local_server(path, key, secret, callback_url, certs_dir, client.clone())
 //!         .await
 //!         .unwrap();

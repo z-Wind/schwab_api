@@ -2,12 +2,13 @@
 
 use oauth2::{
     AuthUrl, AuthorizationCode, ClientId, ClientSecret, CsrfToken, EndpointNotSet, EndpointSet,
-    HttpClientError, RedirectUrl, RefreshToken, Scope, TokenUrl,
+    ErrorResponse, HttpClientError, RedirectUrl, RefreshToken, RevocationUrl, Scope,
+    StandardRevocableToken, TokenUrl,
     basic::{BasicClient, BasicErrorResponseType, BasicRequestTokenError, BasicTokenResponse},
 };
 use oauth2_reqwest::ReqwestClient;
 use reqwest::Client;
-use std::time::Duration;
+use std::{future::Future, time::Duration};
 use tracing::instrument;
 use url::Url;
 
@@ -21,6 +22,11 @@ const SCHWAB_TOKEN_URL: &str = "https://api.schwabapi.com/v1/oauth/token";
 
 /// How long to wait when checking that the authorization server can be reached.
 const REACHABILITY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a token request (exchange or refresh) may take before it counts as a network
+/// failure. Without a limit, a connection that hangs would block every caller waiting for
+/// the access token, since they share one lock.
+const TOKEN_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(super) type RequestTokenError = BasicRequestTokenError<HttpClientError<reqwest::Error>>;
 
@@ -53,6 +59,13 @@ fn describe(err: &RequestTokenError) -> String {
         );
     }
 
+    describe_answer(err)
+}
+
+/// [`describe`] for any kind of request to the authorization server (token, revocation, ...).
+fn describe_answer<TE: ErrorResponse + 'static>(
+    err: &oauth2::RequestTokenError<HttpClientError<reqwest::Error>, TE>,
+) -> String {
     if let oauth2::RequestTokenError::Parse(_, body) = err {
         if body.is_empty() {
             return err.to_string();
@@ -68,6 +81,17 @@ fn describe(err: &RequestTokenError) -> String {
         if !may_hold_credentials && !text.trim().is_empty() {
             return format!("{err}; server response: {}", sanitize(text));
         }
+    }
+
+    if let oauth2::RequestTokenError::Request(cause) = err {
+        // "Request failed" alone says nothing; the cause (timeout, refused connection, ...) does.
+        let mut text = err.to_string();
+        let mut source = std::error::Error::source(cause);
+        while let Some(e) = source {
+            text = format!("{text}: {e}");
+            source = e.source();
+        }
+        return text;
     }
 
     err.to_string()
@@ -99,18 +123,25 @@ fn describe_binary(body: &[u8]) -> String {
 ///
 /// Logging in again cannot fix that, so it must not start an interactive login.
 pub(super) fn is_network_error(err: &RequestTokenError) -> bool {
+    is_network_failure(err)
+}
+
+fn is_network_failure<TE: ErrorResponse + 'static>(
+    err: &oauth2::RequestTokenError<HttpClientError<reqwest::Error>, TE>,
+) -> bool {
     matches!(err, oauth2::RequestTokenError::Request(_))
 }
 
 #[derive(Debug)]
 pub(super) struct OAuthClient {
     oauth2_client:
-        BasicClient<EndpointSet, EndpointNotSet, EndpointNotSet, EndpointNotSet, EndpointSet>,
+        BasicClient<EndpointSet, EndpointNotSet, EndpointNotSet, EndpointSet, EndpointSet>,
     async_client: ReqwestClient,
     /// Used for the reachability check before a login is started.
     http: Client,
     token_endpoint: Url,
     redirect_url: Url,
+    request_timeout: Duration,
 }
 
 impl OAuthClient {
@@ -124,12 +155,27 @@ impl OAuthClient {
         let auth_url = AuthUrl::new(SCHWAB_AUTH_URL.to_string()).expect("Invalid SCHWAB_AUTH_URL");
         let token_url =
             TokenUrl::new(SCHWAB_TOKEN_URL.to_string()).expect("Invalid SCHWAB_TOKEN_URL");
+        // `.../oauth/token` sits next to `.../oauth/revoke`.
+        let revocation_url = RevocationUrl::from_url(
+            token_url
+                .url()
+                .join("revoke")
+                .expect("SCHWAB_TOKEN_URL is a valid base URL"),
+        );
 
-        Self::with_endpoints(app_key, secret, redirect_url, http, auth_url, token_url)
+        Self::with_endpoints(
+            app_key,
+            secret,
+            redirect_url,
+            http,
+            auth_url,
+            token_url,
+            revocation_url,
+        )
     }
 
     /// Like [`new`](Self::new), with explicit OAuth endpoints (the tests point them at a mock
-    /// server).
+    /// server; the revocation endpoint must be HTTPS, which `oauth2` enforces).
     pub(super) fn with_endpoints(
         app_key: String,
         secret: String,
@@ -137,6 +183,7 @@ impl OAuthClient {
         http: Client,
         auth_url: AuthUrl,
         token_url: TokenUrl,
+        revocation_url: RevocationUrl,
     ) -> Result<Self, Error> {
         let redirect_url = RedirectUrl::new(redirect_url).map_err(|e| {
             tracing::error!(error = %e, "invalid redirect URL provided");
@@ -149,6 +196,7 @@ impl OAuthClient {
             .set_client_secret(ClientSecret::new(secret))
             .set_auth_uri(auth_url)
             .set_token_uri(token_url)
+            .set_revocation_url(revocation_url)
             .set_redirect_uri(redirect_url);
 
         Ok(Self {
@@ -157,7 +205,34 @@ impl OAuthClient {
             http,
             token_endpoint,
             redirect_url: redirect,
+            request_timeout: TOKEN_REQUEST_TIMEOUT,
         })
+    }
+
+    /// Runs a token request, turning a request that takes too long into a network failure.
+    ///
+    /// This holds whatever the timeouts of the caller's HTTP client are, so a client built
+    /// without any (`Client::new()`) cannot hang a login or a refresh.
+    async fn within_timeout<T, TE: ErrorResponse + 'static>(
+        &self,
+        request: impl Future<
+            Output = Result<T, oauth2::RequestTokenError<HttpClientError<reqwest::Error>, TE>>,
+        >,
+    ) -> Result<T, oauth2::RequestTokenError<HttpClientError<reqwest::Error>, TE>> {
+        tokio::time::timeout(self.request_timeout, request)
+            .await
+            .unwrap_or_else(|_| {
+                let timed_out = std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!(
+                        "no answer within {} seconds",
+                        self.request_timeout.as_secs()
+                    ),
+                );
+                Err(oauth2::RequestTokenError::Request(HttpClientError::Io(
+                    timed_out,
+                )))
+            })
     }
 
     /// Fails early, before the user is sent to a login page, when this machine cannot reach
@@ -198,13 +273,53 @@ impl OAuthClient {
 
         let refresh_token = RefreshToken::new(refresh_token.to_string());
         let result = self
-            .oauth2_client
-            .exchange_refresh_token(&refresh_token)
-            .request_async(&self.async_client)
+            .within_timeout(
+                self.oauth2_client
+                    .exchange_refresh_token(&refresh_token)
+                    .request_async(&self.async_client),
+            )
             .await?;
 
         tracing::info!("access token refreshed successfully via refresh token");
         Ok(result)
+    }
+
+    /// Asks Schwab to invalidate a refresh token (the access token it stands for stays valid
+    /// until it expires on its own).
+    ///
+    /// Only a `200` counts as revoked. Anything else, including no answer at all, is an error
+    /// and the token may still be valid, so the caller can try again.
+    #[instrument(skip_all)]
+    pub(super) async fn revoke(&self, refresh_token: &str) -> Result<(), Error> {
+        tracing::debug!("revoking the refresh token");
+
+        let request = self
+            .oauth2_client
+            .revoke_token(StandardRevocableToken::RefreshToken(RefreshToken::new(
+                refresh_token.to_string(),
+            )))
+            .map_err(|e| Error::Config(format!("cannot revoke the refresh token: {e}")))?;
+
+        self.within_timeout(request.request_async(&self.async_client))
+            .await
+            .map_err(|e| {
+                let reason = describe_answer(&e);
+                tracing::error!(error = %reason, "revoking the refresh token failed");
+                if is_network_failure(&e) {
+                    Error::Token(format!(
+                        "cannot reach the authorization server to revoke the refresh token \
+                         ({reason}); the token was not revoked"
+                    ))
+                } else {
+                    Error::Token(format!(
+                        "the authorization server refused to revoke the refresh token \
+                         ({reason}); the token may still be valid"
+                    ))
+                }
+            })?;
+
+        tracing::info!("refresh token revoked");
+        Ok(())
     }
 
     fn auth_code_url(&self) -> (Url, CsrfToken) {
@@ -234,9 +349,11 @@ impl Authorization for OAuthClient {
         tracing::info!("exchanging authorization code for tokens");
 
         let response = self
-            .oauth2_client
-            .exchange_code(AuthorizationCode::new(code))
-            .request_async(&self.async_client)
+            .within_timeout(
+                self.oauth2_client
+                    .exchange_code(AuthorizationCode::new(code))
+                    .request_async(&self.async_client),
+            )
             .await
             .map_err(|e| {
                 let reason = describe(&e);
@@ -275,6 +392,7 @@ mod tests {
             Client::new(),
             AuthUrl::new(format!("{server_url}/authorize")).unwrap(),
             TokenUrl::new(format!("{server_url}/token")).unwrap(),
+            RevocationUrl::new("https://127.0.0.1:1/revoke".to_string()).unwrap(),
         )
         .unwrap()
     }
@@ -591,5 +709,50 @@ mod tests {
         // test refresh access token
         let access_token = client.refresh(&token.refresh).await.unwrap();
         tracing::debug!(?access_token);
+    }
+
+    /// A server that accepts the connection and never answers.
+    async fn silent_server() -> (u16, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+        (port, task)
+    }
+
+    #[test(tokio::test)]
+    async fn test_a_refresh_that_gets_no_answer_is_a_network_failure() {
+        let (port, server) = silent_server().await;
+        let mut client = client_for(&format!("http://127.0.0.1:{port}"));
+        client.request_timeout = Duration::from_millis(200);
+
+        let started = std::time::Instant::now();
+        let err = client.refresh("REFRESH").await.unwrap_err();
+
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(is_network_error(&err), "{err:?}");
+        let reason = describe(&err);
+        assert!(reason.contains("no answer within"), "{reason}");
+        server.abort();
+    }
+
+    #[test(tokio::test)]
+    async fn test_an_exchange_that_gets_no_answer_is_not_a_rejected_code() {
+        let (port, server) = silent_server().await;
+        let mut client = client_for(&format!("http://127.0.0.1:{port}"));
+        client.request_timeout = Duration::from_millis(200);
+
+        let rejection = client.exchange("CODE".to_string()).await.unwrap_err();
+
+        // Logging in again cannot help when nothing answers, so no fallback login either.
+        assert!(
+            matches!(&rejection, Rejection::Failed(Error::Token(reason)) if reason.contains("no answer within")),
+            "{rejection:?}"
+        );
+        server.abort();
     }
 }

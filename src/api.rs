@@ -422,6 +422,8 @@ impl<T: Tokener> Api<T> {
     ///
     /// `types`
     ///
+    /// Only transactions of these types are returned; an empty list means every type.
+    ///
     /// Specifies that only transactions of this status should be returned.
     ///
     /// Available values : `TRADE`, `RECEIVE_AND_DELIVER`, `DIVIDEND_OR_INTEREST`, `ACH_RECEIPT`, `ACH_DISBURSEMENT`, `CASH_RECEIPT`, `CASH_DISBURSEMENT`, `ELECTRONIC_FUND`, `WIRE_OUT`, `WIRE_IN`, `JOURNAL`, `MEMORANDUM`, `MARGIN_CALL`, `MONEY_MARKET`, `SMA_ADJUSTMENT`
@@ -431,7 +433,7 @@ impl<T: Tokener> Api<T> {
         account_number: String,
         start_date: chrono::DateTime<chrono::Utc>,
         end_date: chrono::DateTime<chrono::Utc>,
-        types: TransactionType,
+        types: Vec<TransactionType>,
     ) -> Result<trader::GetAccountTransactions, Error> {
         tracing::debug!("building account transactions request");
         let access_token = self.tokener.get_access_token().await?;
@@ -1063,28 +1065,24 @@ mod tests {
         tracing::debug!(?rsp);
     }
 
+    /// The id of a recent order. Schwab only keeps orders for a limited time, so a fixed
+    /// range in the past ends up empty; the orders placed by `test_post_put_delete_account_order`
+    /// are enough.
     async fn get_account_orders() -> i64 {
         let api = client().await;
+        let now = chrono::Utc::now();
         let req = api
             .get_account_orders(
                 account_number().await,
-                chrono::NaiveDate::from_ymd_opt(2024, 5, 1)
-                    .unwrap()
-                    .and_hms_milli_opt(0, 0, 1, 444)
-                    .unwrap()
-                    .and_local_timezone(chrono::Utc)
-                    .unwrap(),
-                chrono::NaiveDate::from_ymd_opt(2024, 5, 26)
-                    .unwrap()
-                    .and_hms_milli_opt(0, 0, 1, 444)
-                    .unwrap()
-                    .and_local_timezone(chrono::Utc)
-                    .unwrap(),
+                now - chrono::Duration::days(30),
+                now,
             )
             .await
             .unwrap();
         let rsp = req.send().await.unwrap();
-        rsp[0].order_id
+        rsp.first()
+            .expect("no order in the last 30 days: run test_post_put_delete_account_order first")
+            .order_id
     }
 
     #[cfg_attr(
@@ -1285,6 +1283,123 @@ mod tests {
         tracing::debug!(?rsp);
     }
 
+    /// `Tokener::revoke` against the real Schwab (DESTRUCTIVE).
+    ///
+    /// It revokes the refresh token stored in `~/.credentials/Schwab-rust.json`, so afterwards
+    /// that token is useless and the next run has to log in again. It only runs when
+    /// `SCHWAB_REVOKE_TEST=1` is set:
+    ///
+    /// ```text
+    /// SCHWAB_REVOKE_TEST=1 cargo test --features test_online \
+    ///     test_revoke_refresh_token -- --ignored --nocapture
+    /// ```
+    #[ignore = "Destructive: revokes the stored refresh token. See the doc comment."]
+    #[test(tokio::test)]
+    async fn test_revoke_refresh_token() {
+        if std::env::var("SCHWAB_REVOKE_TEST").as_deref() != Ok("1") {
+            tracing::warn!("SCHWAB_REVOKE_TEST=1 is not set; nothing was revoked");
+            return;
+        }
+
+        #[allow(clippy::option_env_unwrap)]
+        let key = option_env!("SCHWAB_API_KEY").expect("SCHWAB_API_KEY");
+        #[allow(clippy::option_env_unwrap)]
+        let secret = option_env!("SCHWAB_SECRET").expect("SCHWAB_SECRET");
+        let api = client().await;
+        let path = dirs::home_dir()
+            .expect("home dir")
+            .join(".credentials")
+            .join("Schwab-rust.json");
+        let stored: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).expect("a stored token")).unwrap();
+        let refresh = stored["refresh"]
+            .as_str()
+            .expect("a refresh token")
+            .to_string();
+
+        api.tokener.revoke().await.unwrap();
+
+        assert!(!path.exists(), "the token file must be deleted");
+
+        // Schwab itself no longer accepts the old refresh token.
+        let body = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs([("grant_type", "refresh_token"), ("refresh_token", &refresh)])
+            .finish();
+        let rsp = Client::new()
+            .post("https://api.schwabapi.com/v1/oauth/token")
+            .basic_auth(key, Some(secret))
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        let status = rsp.status();
+        // Never show a success body: it holds tokens.
+        assert!(
+            !status.is_success(),
+            "the revoked refresh token still refreshes"
+        );
+        tracing::info!(%status, body = %rsp.text().await.unwrap().chars().take(300).collect::<String>(), "refresh after revoking");
+    }
+
+    /// Several `types` are sent comma-separated; Schwab accepts them and returns only those.
+    #[cfg_attr(
+        not(feature = "test_online"),
+        ignore = r#"Without the "test_online" feature enabled, to activate it, corresponding SCHWAB_API_KEY, SCHWAB_SECRET and SCHWAB_CALLBACK_URL need to be provided in the environment."#
+    )]
+    #[test(tokio::test)]
+    async fn test_get_account_transactions_with_several_types() {
+        let api = client().await;
+        let account_number = account_number().await;
+        let start = chrono::NaiveDate::from_ymd_opt(2023, 5, 1)
+            .unwrap()
+            .and_hms_milli_opt(0, 0, 1, 444)
+            .unwrap()
+            .and_utc();
+        let end = chrono::NaiveDate::from_ymd_opt(2024, 5, 1)
+            .unwrap()
+            .and_hms_milli_opt(0, 0, 1, 444)
+            .unwrap()
+            .and_utc();
+
+        let one = api
+            .get_account_transactions(
+                account_number.clone(),
+                start,
+                end,
+                vec![TransactionType::Trade],
+            )
+            .await
+            .unwrap()
+            .send()
+            .await
+            .unwrap();
+        let two = api
+            .get_account_transactions(
+                account_number,
+                start,
+                end,
+                vec![TransactionType::Trade, TransactionType::DividendOrInterest],
+            )
+            .await
+            .unwrap()
+            .send()
+            .await
+            .unwrap();
+
+        assert!(
+            two.len() >= one.len(),
+            "several types returned fewer items than one: {} < {}",
+            two.len(),
+            one.len()
+        );
+        assert!(two.iter().all(|t| matches!(
+            t.type_field,
+            model::trader::transactions::TransactionType::Trade
+                | model::trader::transactions::TransactionType::DividendOrInterest
+        )));
+    }
+
     #[cfg_attr(
         not(feature = "test_online"),
         ignore = r#"Without the "test_online" feature enabled, to activate it, corresponding SCHWAB_API_KEY, SCHWAB_SECRET and SCHWAB_CALLBACK_URL need to be provided in the environment."#
@@ -1308,7 +1423,7 @@ mod tests {
                     .unwrap()
                     .and_local_timezone(chrono::Utc)
                     .unwrap(),
-                TransactionType::Trade,
+                vec![TransactionType::Trade],
             )
             .await
             .unwrap();
@@ -1335,7 +1450,7 @@ mod tests {
                     .unwrap()
                     .and_local_timezone(chrono::Utc)
                     .unwrap(),
-                TransactionType::Trade,
+                vec![TransactionType::Trade],
             )
             .await
             .unwrap();

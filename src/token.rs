@@ -21,6 +21,14 @@ pub trait Tokener {
     fn get_access_token(&self) -> impl std::future::Future<Output = Result<String, Error>> + Send;
 
     fn redo_authorization(&self) -> impl std::future::Future<Output = Result<(), Error>> + Send;
+
+    /// Makes Schwab invalidate the refresh token, then forgets the token: the stored file is
+    /// deleted and the next use logs in again.
+    ///
+    /// The access token already handed out stays valid until it expires on its own (about
+    /// 25 minutes). If Schwab cannot be reached or does not accept the request, nothing is
+    /// changed locally and the error is returned, so it can be tried again.
+    fn revoke(&self) -> impl std::future::Future<Output = Result<(), Error>> + Send;
 }
 
 #[derive(Debug)]
@@ -219,11 +227,43 @@ impl<CM: ChannelMessenger> Tokener for TokenChecker<CM> {
         tracing::info!("full re-authorization completed successfully");
         Ok(())
     }
+
+    #[instrument(skip(self))]
+    async fn revoke(&self) -> Result<(), Error> {
+        let mut token = self.token.lock().await;
+
+        if token.refresh.is_empty() {
+            tracing::info!("no refresh token; nothing to revoke");
+            return Ok(());
+        }
+
+        // Revoke before forgetting: if this fails the token is still the only way in.
+        self.client.revoke(&token.refresh).await?;
+
+        // An empty token is neither valid nor refreshable, so the next use logs in again.
+        *token = Token::default();
+        match std::fs::remove_file(&self.path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                tracing::error!(error = %e, "failed to delete the token file after revoking");
+                return Err(Error::Token(format!(
+                    "the refresh token was revoked, but the token file {} could not be deleted \
+                     ({e}); delete it by hand",
+                    self.path.display()
+                )));
+            }
+        }
+
+        tracing::info!("refresh token revoked and the stored token removed");
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use oauth2::{AuthUrl, TokenUrl};
+    use oauth2::{AuthUrl, RevocationUrl, TokenUrl};
+    use std::sync::Arc;
     use test_log::test;
 
     use channel_messenger::compound_messenger::CompoundMessenger;
@@ -331,13 +371,27 @@ mod tests {
         path: PathBuf,
         messenger: MockMessenger,
     ) -> TokenChecker<MockMessenger> {
+        checker_revoking_at(server_url, "https://127.0.0.1:1/revoke", path, messenger)
+    }
+
+    fn checker_revoking_at(
+        server_url: &str,
+        revocation_url: &str,
+        path: PathBuf,
+        messenger: MockMessenger,
+    ) -> TokenChecker<MockMessenger> {
         let client = OAuthClient::with_endpoints(
             "KEY".to_string(),
             "SECRET".to_string(),
             "https://127.0.0.1:8080".to_string(),
-            Client::new(),
+            // The revocation endpoint is served over TLS with the self-signed test certificate.
+            Client::builder()
+                .danger_accept_invalid_certs(true)
+                .build()
+                .unwrap(),
             AuthUrl::new(format!("{server_url}/authorize")).unwrap(),
             TokenUrl::new(format!("{server_url}/token")).unwrap(),
+            RevocationUrl::new(revocation_url.to_string()).unwrap(),
         )
         .unwrap();
 
@@ -446,5 +500,186 @@ mod tests {
         assert_eq!(saved.access, "ACCESS");
         assert_eq!(saved.refresh, "REFRESH");
         assert_eq!(checker.channel.logins(), 1);
+    }
+
+    /// A revocation endpoint served over TLS (`oauth2` refuses to revoke over plain HTTP),
+    /// which records the requests it gets.
+    struct RevocationServer {
+        url: String,
+        requests: Arc<std::sync::Mutex<Vec<(http::HeaderMap, String)>>>,
+    }
+
+    impl RevocationServer {
+        async fn answering(status: u16, body: &'static str) -> Self {
+            let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = requests.clone();
+            let app = axum::Router::new().fallback(
+                move |headers: http::HeaderMap, request_body: String| {
+                    let seen = seen.clone();
+                    async move {
+                        seen.lock().unwrap().push((headers, request_body));
+                        (http::StatusCode::from_u16(status).unwrap(), body)
+                    }
+                },
+            );
+            let certs = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/certs");
+            let config = axum_server::tls_rustls::RustlsConfig::from_pem_file(
+                certs.join("cert.pem"),
+                certs.join("key.pem"),
+            )
+            .await
+            .unwrap();
+            let handle = axum_server::Handle::<std::net::SocketAddr>::new();
+            let server = axum_server::bind_rustls("127.0.0.1:0".parse().unwrap(), config)
+                .handle(handle.clone())
+                .serve(app.into_make_service());
+            tokio::spawn(server);
+            let address = handle.listening().await.expect("the server must start");
+
+            Self {
+                url: format!("https://{address}/revoke"),
+                requests,
+            }
+        }
+
+        fn requests(&self) -> Vec<(http::HeaderMap, String)> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    /// A checker holding an expired access token and a still valid refresh token,
+    /// stored in `dir`.
+    fn stored_checker(
+        server_url: &str,
+        revocation_url: &str,
+        dir: &tempfile::TempDir,
+    ) -> (TokenChecker<MockMessenger>, PathBuf) {
+        let path = dir.path().join("token.json");
+        let checker = checker_revoking_at(
+            server_url,
+            revocation_url,
+            path.clone(),
+            MockMessenger::delivering("unused"),
+        );
+        expired_access_token().save(&path).unwrap();
+        (checker, path)
+    }
+
+    #[test(tokio::test)]
+    async fn test_revoking_forgets_the_token_and_deletes_its_file() {
+        let revocation = RevocationServer::answering(200, "").await;
+        let dir = tempfile::tempdir().unwrap();
+        let (checker, path) = stored_checker("http://unused.invalid", &revocation.url, &dir);
+
+        checker.revoke().await.unwrap();
+
+        let requests = revocation.requests();
+        assert_eq!(requests.len(), 1);
+        let (headers, body) = &requests[0];
+        assert!(
+            headers["authorization"]
+                .to_str()
+                .unwrap()
+                .starts_with("Basic "),
+            "the client authenticates with Basic auth"
+        );
+        assert!(body.contains("token=OLD_REFRESH"), "{body}");
+        assert!(body.contains("token_type_hint=refresh_token"), "{body}");
+        assert!(!path.exists(), "the token file must be deleted");
+        let token = checker.token.lock().await;
+        assert!(token.refresh.is_empty() && token.access.is_empty());
+        assert!(!token.is_refresh_valid() && !token.is_access_valid());
+    }
+
+    #[test(tokio::test)]
+    async fn test_after_revoking_the_next_use_logs_in_again() {
+        let mut server = mockito::Server::new_async().await;
+        let exchange = server
+            .mock("POST", "/token")
+            .match_body(mockito::Matcher::UrlEncoded(
+                "grant_type".into(),
+                "authorization_code".into(),
+            ))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(TOKEN_JSON)
+            .expect(1)
+            .create_async()
+            .await;
+        let revocation = RevocationServer::answering(200, "").await;
+        let dir = tempfile::tempdir().unwrap();
+        let (checker, path) = stored_checker(&server.url(), &revocation.url, &dir);
+
+        checker.revoke().await.unwrap();
+        let access = checker.get_access_token().await.unwrap();
+
+        exchange.assert_async().await;
+        assert_eq!(access, "ACCESS");
+        assert_eq!(checker.channel.logins(), 1);
+        assert!(path.exists(), "the new login is stored again");
+    }
+
+    #[test(tokio::test)]
+    async fn test_a_refused_revocation_changes_nothing() {
+        let revocation = RevocationServer::answering(400, r#"{"error":"invalid_client"}"#).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (checker, path) = stored_checker("http://unused.invalid", &revocation.url, &dir);
+
+        let err = checker.revoke().await.unwrap_err();
+
+        assert!(
+            matches!(&err, Error::Token(m) if m.contains("invalid_client") && m.contains("may still be valid")),
+            "{err}"
+        );
+        assert!(path.exists(), "the token file must stay");
+        assert_eq!(checker.token.lock().await.refresh, "OLD_REFRESH");
+    }
+
+    #[test(tokio::test)]
+    async fn test_an_unreachable_server_changes_nothing_when_revoking() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let dir = tempfile::tempdir().unwrap();
+        let (checker, path) = stored_checker(
+            "http://unused.invalid",
+            &format!("https://127.0.0.1:{port}/revoke"),
+            &dir,
+        );
+
+        let err = checker.revoke().await.unwrap_err();
+
+        assert!(
+            matches!(&err, Error::Token(m) if m.contains("was not revoked")),
+            "{err}"
+        );
+        assert!(path.exists());
+        assert_eq!(checker.token.lock().await.refresh, "OLD_REFRESH");
+    }
+
+    #[test(tokio::test)]
+    async fn test_revoking_twice_asks_the_server_once() {
+        let revocation = RevocationServer::answering(200, "").await;
+        let dir = tempfile::tempdir().unwrap();
+        let (checker, _path) = stored_checker("http://unused.invalid", &revocation.url, &dir);
+
+        checker.revoke().await.unwrap();
+        checker.revoke().await.unwrap();
+
+        assert_eq!(revocation.requests().len(), 1);
+    }
+
+    #[test(tokio::test)]
+    async fn test_a_revocation_error_never_shows_a_body_with_tokens() {
+        let revocation =
+            RevocationServer::answering(500, r#"{"refresh_token":"SECRET_VALUE"}"#).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (checker, _path) = stored_checker("http://unused.invalid", &revocation.url, &dir);
+
+        let err = checker.revoke().await.unwrap_err().to_string();
+
+        assert!(!err.contains("SECRET_VALUE"), "{err}");
     }
 }

@@ -767,10 +767,10 @@ pub struct GetAccountTransactions {
     // NOTE: If there is any special character in the symbol, please send th encoded value.
     symbol: Option<String>,
 
-    /// Specifies that only transactions of this status should be returned.
+    /// Specifies that only transactions of these types should be returned; none means all types.
     ///
     /// Available values : `TRADE`, `RECEIVE_AND_DELIVER`, `DIVIDEND_OR_INTEREST`, `ACH_RECEIPT`, `ACH_DISBURSEMENT`, `CASH_RECEIPT`, `CASH_DISBURSEMENT`, `ELECTRONIC_FUND`, `WIRE_OUT`, `WIRE_IN`, `JOURNAL`, `MEMORANDUM`, `MARGIN_CALL`, `MONEY_MARKET`, `SMA_ADJUSTMENT`
-    types: TransactionType,
+    types: Vec<TransactionType>,
 }
 
 impl GetAccountTransactions {
@@ -784,7 +784,7 @@ impl GetAccountTransactions {
         account_number: String,
         start_date: chrono::DateTime<chrono::Utc>,
         end_date: chrono::DateTime<chrono::Utc>,
-        types: TransactionType,
+        types: Vec<TransactionType>,
     ) -> Self {
         let req = client
             .get(Self::endpoint(account_number.clone()).url())
@@ -797,7 +797,7 @@ impl GetAccountTransactions {
         account_number: String,
         start_date: chrono::DateTime<chrono::Utc>,
         end_date: chrono::DateTime<chrono::Utc>,
-        types: TransactionType,
+        types: Vec<TransactionType>,
     ) -> Self {
         Self {
             req,
@@ -820,7 +820,7 @@ impl GetAccountTransactions {
             ("startDate", self.start_date.format("%+").to_string()),
             ("endDate", self.end_date.format("%+").to_string()),
         ]);
-        req = req.query(&[("types", self.types)]);
+        req = req.query(&[("types", TransactionType::query_value(&self.types))]);
         if let Some(x) = self.symbol {
             req = req.query(&[("symbol", x)]);
         }
@@ -1619,7 +1619,7 @@ mod tests {
             .and_local_timezone(chrono::Utc)
             .unwrap();
         let symbol = "VTI".to_string();
-        let types = TransactionType::ReceiveAndDeliver;
+        let types = vec![TransactionType::ReceiveAndDeliver, TransactionType::Trade];
 
         // Create a mock
         let mock = server
@@ -1628,7 +1628,7 @@ mod tests {
                 Matcher::UrlEncoded("startDate".into(), start_date.format("%+").to_string()),
                 Matcher::UrlEncoded("endDate".into(), end_date.format("%+").to_string()),
                 Matcher::UrlEncoded("symbol".into(), symbol.clone()),
-                Matcher::UrlEncoded("types".into(), "RECEIVE_AND_DELIVER".into()),
+                Matcher::UrlEncoded("types".into(), "RECEIVE_AND_DELIVER,TRADE".into()),
             ]))
             .with_status(200)
             .with_header("content-type", "application/json")
@@ -1650,7 +1650,7 @@ mod tests {
             account_number.clone(),
             start_date,
             end_date,
-            types,
+            types.clone(),
         );
 
         // check initial value

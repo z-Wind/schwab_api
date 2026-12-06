@@ -32,7 +32,6 @@ tokio = { version = "1", features = [
     "io-std",
 ] }
 reqwest = { version = "0.13", features = ["json", "query", "gzip"] }
-dirs = "7.0"
 url = "2.5"
 http = "1.5"
 axum = { version = "0.8", features = ["macros"] }
@@ -47,6 +46,7 @@ strum_macros = "0.28"
 rust_decimal = { version = "1.43", features = ["serde-float"], optional = true }
 
 [dev-dependencies]
+dirs = "7.0"
 tower = { version = "0.5", features = ["util"] }
 serde_test = "1.0"
 mockito = "1.7"
