@@ -105,16 +105,12 @@ impl StdioMessenger {
 impl StdioMessenger {
     /// What the user is shown before the prompt.
     fn instructions(context: &AuthContext) -> String {
-        let notice = context
-            .notice
-            .as_ref()
-            .map(|reason| {
-                format!(
-                    "\nAutomatic login could not be completed: {reason}\n\
+        let notice = context.notice.as_ref().map_or_default(|reason| {
+            format!(
+                "\nAutomatic login could not be completed: {reason}\n\
                      Switching to the manual login flow.\n"
-                )
-            })
-            .unwrap_or_default();
+            )
+        });
         let auth_url = &context.auth_url;
 
         format!(

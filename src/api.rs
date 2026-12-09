@@ -1613,6 +1613,9 @@ mod tests {
     fn test_instruments_without_a_match_decode_as_empty() {
         let rsp: model::Instruments = serde_json::from_str("{}").unwrap();
 
-        assert!(rsp.instruments.is_empty());
+        assert_eq!(
+            rsp.instruments,
+            [] as [model::market_data::instrument::InstrumentResponse; 0]
+        );
     }
 }

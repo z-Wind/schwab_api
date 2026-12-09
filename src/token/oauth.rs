@@ -626,7 +626,7 @@ mod tests {
         let first = client.new_context();
         let second = client.new_context();
 
-        assert!(!first.csrf.secret().is_empty());
+        assert_ne!(first.csrf.secret(), "");
         assert_ne!(first.csrf.secret(), second.csrf.secret());
         assert_ne!(first.auth_url, second.auth_url);
         assert_eq!(first.notice, None);

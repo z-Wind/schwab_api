@@ -184,13 +184,13 @@ pub(crate) mod mock {
             context
         }
 
-        async fn exchange(&self, code: String) -> Result<String, Rejection> {
+        fn exchange(&self, code: String) -> impl Future<Output = Result<String, Rejection>> {
             self.exchanged.lock().unwrap().push(code.clone());
-            match self.answers.lock().unwrap().pop_front() {
+            std::future::ready(match self.answers.lock().unwrap().pop_front() {
                 None => Ok(code),
                 Some(Answer::Reject(reason)) => Err(Rejection::Rejected(reason.to_owned())),
                 Some(Answer::Fail(reason)) => Err(Rejection::Failed(Error::Token(reason.into()))),
-            }
+            })
         }
     }
 
