@@ -204,7 +204,9 @@ mod tests {
         );
         let auth = MockAuth::with_fixed_csrf("CSRF").with_redirect_url("https://127.0.0.1:8081");
 
-        // If falling back to stdio, input: https://127.0.0.1:8081/?state=CSRF&code=code
+        // The real browser is opened at a fake login page;
+        // input: https://127.0.0.1:8081/?state=CSRF&code=code
+        // If falling back to stdio, paste the same URL into the terminal.
         assert_eq!("code", messenger.login(&auth).await.unwrap());
     }
 }

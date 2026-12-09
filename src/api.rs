@@ -5,9 +5,12 @@ pub mod market_data;
 pub mod parameter;
 pub mod trader;
 
+use chrono::{DateTime, Utc};
 use reqwest::{Client, RequestBuilder, Response};
 use serde::de::DeserializeOwned;
 use std::fs;
+use std::io::Write;
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::instrument;
 
@@ -251,8 +254,8 @@ impl<T: Tokener> Api<T> {
     pub async fn get_account_orders(
         &self,
         account_number: String,
-        from_entered_time: chrono::DateTime<chrono::Utc>,
-        to_entered_time: chrono::DateTime<chrono::Utc>,
+        from_entered_time: DateTime<Utc>,
+        to_entered_time: DateTime<Utc>,
     ) -> Result<trader::GetAccountOrdersRequest, Error> {
         tracing::debug!("building account orders request");
         let access_token = self.tokener.get_access_token().await?;
@@ -372,8 +375,8 @@ impl<T: Tokener> Api<T> {
     #[instrument(skip(self))]
     pub async fn get_accounts_orders(
         &self,
-        from_entered_time: chrono::DateTime<chrono::Utc>,
-        to_entered_time: chrono::DateTime<chrono::Utc>,
+        from_entered_time: DateTime<Utc>,
+        to_entered_time: DateTime<Utc>,
     ) -> Result<trader::GetAccountsOrdersRequest, Error> {
         tracing::debug!("building accounts orders request");
         let access_token = self.tokener.get_access_token().await?;
@@ -431,8 +434,8 @@ impl<T: Tokener> Api<T> {
     pub async fn get_account_transactions(
         &self,
         account_number: String,
-        start_date: chrono::DateTime<chrono::Utc>,
-        end_date: chrono::DateTime<chrono::Utc>,
+        start_date: DateTime<Utc>,
+        end_date: DateTime<Utc>,
         types: Vec<TransactionType>,
     ) -> Result<trader::GetAccountTransactions, Error> {
         tracing::debug!("building account transactions request");
@@ -593,8 +596,6 @@ where
 /// This is best effort: a failure here is only logged.
 #[instrument(skip(json), fields(model = %model))]
 fn save_raw_json(folder: &str, model: &str, json: &str) {
-    use std::io::Write;
-
     if json.trim().is_empty() {
         tracing::warn!("JSON content is empty; skipping file save.");
         return;
@@ -612,7 +613,7 @@ fn save_raw_json(folder: &str, model: &str, json: &str) {
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());
-    let file_path = std::path::Path::new(folder).join(format!("error_{model}_{timestamp}.json"));
+    let file_path = Path::new(folder).join(format!("error_{model}_{timestamp}.json"));
 
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -637,10 +638,12 @@ fn save_raw_json(folder: &str, model: &str, json: &str) {
 
 #[cfg(test)]
 mod tests {
+    use chrono::Datelike;
+    use chrono::Duration;
+    use chrono::NaiveDate;
     use pretty_assertions::assert_eq;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
-    use std::path::Path;
     use std::path::PathBuf;
     use tempfile::tempdir;
     use test_log::test;
@@ -685,7 +688,7 @@ mod tests {
         );
 
         let client = Client::new();
-        let token_checker = TokenChecker::new_with_custom_auth(
+        let token_checker = TokenChecker::new_with_messenger(
             path,
             key,
             secret,
@@ -704,9 +707,7 @@ mod tests {
     /// E-mini S&P 500 expires on the third Friday of March (H), June (M), September (U) and
     /// December (Z). The contract of the next quarterly month that has not started yet is
     /// always still trading.
-    fn e_mini_sp500_symbol(today: chrono::NaiveDate) -> String {
-        use chrono::Datelike;
-
+    fn e_mini_sp500_symbol(today: NaiveDate) -> String {
         let (mut year, mut month) = (today.year(), today.month() + 1);
         while month % 3 != 0 {
             month += 1;
@@ -726,8 +727,7 @@ mod tests {
 
     #[test]
     fn test_e_mini_sp500_symbol_follows_the_date() {
-        let symbol =
-            |y, m, d| e_mini_sp500_symbol(chrono::NaiveDate::from_ymd_opt(y, m, d).unwrap());
+        let symbol = |y, m, d| e_mini_sp500_symbol(NaiveDate::from_ymd_opt(y, m, d).unwrap());
 
         assert_eq!(symbol(2026, 12, 5), "/ESH27");
         assert_eq!(symbol(2026, 11, 20), "/ESZ26");
@@ -755,7 +755,7 @@ mod tests {
                 // FUTURE
                 // https://help.streetsmart.schwab.com/edge/1.68/Content/Futures%20Symbols.htm
                 // '/' + 'root symbol' + 'month code' + 'year code'
-                e_mini_sp500_symbol(chrono::Utc::now().date_naive()),
+                e_mini_sp500_symbol(Utc::now().date_naive()),
                 // FUTURE_OPTION #unsupported
                 //"ESZ24.CME".into(),
                 // INDEX
@@ -1054,17 +1054,17 @@ mod tests {
         let req = api
             .get_account_orders(
                 account_number().await,
-                chrono::NaiveDate::from_ymd_opt(2024, 1, 1)
+                NaiveDate::from_ymd_opt(2024, 1, 1)
                     .unwrap()
                     .and_hms_milli_opt(0, 0, 1, 444)
                     .unwrap()
-                    .and_local_timezone(chrono::Utc)
+                    .and_local_timezone(Utc)
                     .unwrap(),
-                chrono::NaiveDate::from_ymd_opt(2025, 1, 1)
+                NaiveDate::from_ymd_opt(2025, 1, 1)
                     .unwrap()
                     .and_hms_milli_opt(0, 0, 1, 444)
                     .unwrap()
-                    .and_local_timezone(chrono::Utc)
+                    .and_local_timezone(Utc)
                     .unwrap(),
             )
             .await
@@ -1078,13 +1078,9 @@ mod tests {
     /// are enough.
     async fn get_account_orders() -> i64 {
         let api = client().await;
-        let now = chrono::Utc::now();
+        let now = Utc::now();
         let req = api
-            .get_account_orders(
-                account_number().await,
-                now - chrono::Duration::days(30),
-                now,
-            )
+            .get_account_orders(account_number().await, now - Duration::days(30), now)
             .await
             .unwrap();
         let rsp = req.send().await.unwrap();
@@ -1106,6 +1102,9 @@ mod tests {
             symbol: "VEA".to_string(),
         };
         let quantity = to_number(1.0);
+
+        // Must exceed both the account balance and the broker's minimum limit price,
+        // while staying low enough not to execute.
         let price = to_number(8.0);
         let modified_price = to_number(9.0);
 
@@ -1246,17 +1245,17 @@ mod tests {
         let api = client().await;
         let req = api
             .get_accounts_orders(
-                chrono::NaiveDate::from_ymd_opt(2024, 6, 1)
+                NaiveDate::from_ymd_opt(2024, 6, 1)
                     .unwrap()
                     .and_hms_milli_opt(0, 0, 1, 444)
                     .unwrap()
-                    .and_local_timezone(chrono::Utc)
+                    .and_local_timezone(Utc)
                     .unwrap(),
-                chrono::NaiveDate::from_ymd_opt(2025, 5, 20)
+                NaiveDate::from_ymd_opt(2025, 5, 20)
                     .unwrap()
                     .and_hms_milli_opt(0, 0, 1, 444)
                     .unwrap()
-                    .and_local_timezone(chrono::Utc)
+                    .and_local_timezone(Utc)
                     .unwrap(),
             )
             .await
@@ -1359,12 +1358,12 @@ mod tests {
     async fn test_get_account_transactions_with_several_types() {
         let api = client().await;
         let account_number = account_number().await;
-        let start = chrono::NaiveDate::from_ymd_opt(2023, 5, 1)
+        let start = NaiveDate::from_ymd_opt(2023, 5, 1)
             .unwrap()
             .and_hms_milli_opt(0, 0, 1, 444)
             .unwrap()
             .and_utc();
-        let end = chrono::NaiveDate::from_ymd_opt(2024, 5, 1)
+        let end = NaiveDate::from_ymd_opt(2024, 5, 1)
             .unwrap()
             .and_hms_milli_opt(0, 0, 1, 444)
             .unwrap()
@@ -1419,17 +1418,17 @@ mod tests {
         let req = api
             .get_account_transactions(
                 account_number().await,
-                chrono::NaiveDate::from_ymd_opt(2023, 5, 1)
+                NaiveDate::from_ymd_opt(2023, 5, 1)
                     .unwrap()
                     .and_hms_milli_opt(0, 0, 1, 444)
                     .unwrap()
-                    .and_local_timezone(chrono::Utc)
+                    .and_local_timezone(Utc)
                     .unwrap(),
-                chrono::NaiveDate::from_ymd_opt(2024, 5, 1)
+                NaiveDate::from_ymd_opt(2024, 5, 1)
                     .unwrap()
                     .and_hms_milli_opt(0, 0, 1, 444)
                     .unwrap()
-                    .and_local_timezone(chrono::Utc)
+                    .and_local_timezone(Utc)
                     .unwrap(),
                 vec![TransactionType::Trade],
             )
@@ -1446,17 +1445,17 @@ mod tests {
         let req = api
             .get_account_transactions(
                 account_number().await,
-                chrono::NaiveDate::from_ymd_opt(2023, 5, 1)
+                NaiveDate::from_ymd_opt(2023, 5, 1)
                     .unwrap()
                     .and_hms_milli_opt(0, 0, 1, 444)
                     .unwrap()
-                    .and_local_timezone(chrono::Utc)
+                    .and_local_timezone(Utc)
                     .unwrap(),
-                chrono::NaiveDate::from_ymd_opt(2024, 5, 1)
+                NaiveDate::from_ymd_opt(2024, 5, 1)
                     .unwrap()
                     .and_hms_milli_opt(0, 0, 1, 444)
                     .unwrap()
-                    .and_local_timezone(chrono::Utc)
+                    .and_local_timezone(Utc)
                     .unwrap(),
                 vec![TransactionType::Trade],
             )

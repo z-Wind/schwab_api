@@ -6,6 +6,7 @@ mod oauth;
 mod store;
 
 use reqwest::Client;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use tokio::sync::Mutex;
 use tracing::instrument;
@@ -18,9 +19,9 @@ use oauth::OAuthClient;
 use store::Token;
 
 pub trait Tokener {
-    fn get_access_token(&self) -> impl std::future::Future<Output = Result<String, Error>> + Send;
+    fn get_access_token(&self) -> impl Future<Output = Result<String, Error>> + Send;
 
-    fn redo_authorization(&self) -> impl std::future::Future<Output = Result<(), Error>> + Send;
+    fn redo_authorization(&self) -> impl Future<Output = Result<(), Error>> + Send;
 
     /// Makes Schwab invalidate the refresh token, then forgets the token: the stored file is
     /// deleted and the next use logs in again.
@@ -28,7 +29,7 @@ pub trait Tokener {
     /// The access token already handed out stays valid until it expires on its own (about
     /// 25 minutes). If Schwab cannot be reached or does not accept the request, nothing is
     /// changed locally and the error is returned, so it can be tried again.
-    fn revoke(&self) -> impl std::future::Future<Output = Result<(), Error>> + Send;
+    fn revoke(&self) -> impl Future<Output = Result<(), Error>> + Send;
 }
 
 #[derive(Debug)]
@@ -44,7 +45,7 @@ impl<CM: ChannelMessenger> TokenChecker<CM> {
         skip(client_id, secret, async_client, messenger),
         fields(path = %path.display(), redirect_url = %redirect_url)
     )]
-    pub async fn new_with_custom_auth(
+    pub async fn new_with_messenger(
         path: PathBuf,
         client_id: String,
         secret: String,
@@ -169,7 +170,7 @@ impl TokenChecker<LocalServerMessenger> {
         tracing::info!("initializing token checker with local server messenger");
 
         let messenger = LocalServerMessenger::new(&certs_dir).await?;
-        Self::new_with_custom_auth(
+        Self::new_with_messenger(
             path,
             client_id,
             secret,
@@ -196,7 +197,7 @@ impl TokenChecker<StdioMessenger> {
         tracing::info!("initializing token checker with stdio messenger");
 
         let messenger = StdioMessenger::new();
-        Self::new_with_custom_auth(
+        Self::new_with_messenger(
             path,
             client_id,
             secret,
@@ -262,7 +263,9 @@ impl<CM: ChannelMessenger> Tokener for TokenChecker<CM> {
 
 #[cfg(test)]
 mod tests {
+    use chrono::{TimeDelta, Utc};
     use oauth2::{AuthUrl, RevocationUrl, TokenUrl};
+    use std::net::TcpListener;
     use std::sync::Arc;
     use test_log::test;
 
@@ -290,7 +293,7 @@ mod tests {
 
     #[test(tokio::test)]
     #[ignore = "Testing manually for verification. Should be --nocapture"]
-    async fn test_token_checker_new_with_custom_auth() {
+    async fn test_token_checker_new_with_messenger() {
         let path = dirs::home_dir()
             .expect("home dir")
             .join(".credentials")
@@ -302,7 +305,7 @@ mod tests {
             StdioMessenger::new(),
         );
 
-        TokenChecker::new_with_custom_auth(
+        TokenChecker::new_with_messenger(
             path,
             client_id_static().to_string(),
             secret_static().to_string(),
@@ -359,9 +362,9 @@ mod tests {
     fn expired_access_token() -> Token {
         Token {
             refresh: "OLD_REFRESH".to_string(),
-            refresh_expires_in: chrono::Utc::now() + chrono::TimeDelta::days(1),
+            refresh_expires_in: Utc::now() + TimeDelta::days(1),
             access: "OLD_ACCESS".to_string(),
-            access_expires_in: chrono::Utc::now() - chrono::TimeDelta::days(1),
+            access_expires_in: Utc::now() - TimeDelta::days(1),
             type_: "Bearer".to_string(),
         }
     }
@@ -405,7 +408,7 @@ mod tests {
 
     #[test(tokio::test)]
     async fn test_unreachable_server_does_not_start_a_new_login() {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
+        let port = TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
             .unwrap()
@@ -436,7 +439,7 @@ mod tests {
     #[test(tokio::test)]
     async fn test_a_login_is_not_started_when_the_server_cannot_be_reached() {
         // The refresh token is gone, so a login is needed, but nothing can answer.
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
+        let port = TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
             .unwrap()
@@ -637,7 +640,7 @@ mod tests {
 
     #[test(tokio::test)]
     async fn test_an_unreachable_server_changes_nothing_when_revoking() {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
+        let port = TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
             .unwrap()
