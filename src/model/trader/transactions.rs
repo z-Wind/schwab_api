@@ -1,5 +1,7 @@
+use chrono::{DateTime, FixedOffset, Utc};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
+use std::fmt;
 
 use super::accounts::AssetType;
 use crate::Number;
@@ -19,8 +21,8 @@ pub struct Transaction {
     pub type_field: TransactionType,
     pub status: TransactionStatus,
     pub sub_account: TransactionSubAccount,
-    pub trade_date: chrono::DateTime<chrono::Utc>,
-    pub settlement_date: Option<chrono::DateTime<chrono::FixedOffset>>,
+    pub trade_date: DateTime<Utc>,
+    pub settlement_date: Option<DateTime<FixedOffset>>,
     pub position_id: Option<i64>,
     pub order_id: Option<i64>,
     pub net_amount: Number,
@@ -139,7 +141,7 @@ pub struct TransactionFixedIncome {
 
     #[serde(rename = "type")]
     pub type_field: TransactionFixedIncomeType,
-    pub maturity_date: chrono::DateTime<chrono::Utc>,
+    pub maturity_date: DateTime<Utc>,
     pub factor: Option<Number>,
     pub multiplier: Option<Number>,
     pub variable_rate: Option<Number>,
@@ -168,9 +170,9 @@ pub struct Future {
     pub active_contract: bool,
     #[serde(rename = "type")]
     pub type_field: FutureType,
-    pub expiration_date: chrono::DateTime<chrono::Utc>,
-    pub last_trading_date: chrono::DateTime<chrono::Utc>,
-    pub first_notice_date: chrono::DateTime<chrono::Utc>,
+    pub expiration_date: DateTime<Utc>,
+    pub last_trading_date: DateTime<Utc>,
+    pub first_notice_date: DateTime<Utc>,
     pub multiplier: Number,
 }
 
@@ -198,9 +200,9 @@ pub struct TransactionMutualFund {
     pub fund_group: String,
     #[serde(rename = "type")]
     pub type_field: TransactionMutualFundType,
-    pub exchange_cutoff_time: chrono::DateTime<chrono::Utc>,
-    pub purchase_cutoff_time: chrono::DateTime<chrono::Utc>,
-    pub redemption_cutoff_time: chrono::DateTime<chrono::Utc>,
+    pub exchange_cutoff_time: DateTime<Utc>,
+    pub purchase_cutoff_time: DateTime<Utc>,
+    pub redemption_cutoff_time: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -209,7 +211,7 @@ pub struct TransactionOption {
     #[serde(flatten)]
     pub transaction_base_instrument: TransactionBaseInstrument,
 
-    pub expiration_date: chrono::DateTime<chrono::Utc>,
+    pub expiration_date: DateTime<Utc>,
     /// xml: `OrderedMap` { "name": "optionDeliverables", "wrapped": true }
     pub option_deliverables: Vec<TransactionAPIOptionDeliverable>,
     pub option_premium_multiplier: i64,
@@ -435,8 +437,8 @@ pub enum TransactionSubAccount {
     Unknown,
 }
 
-impl std::fmt::Display for TransactionSubAccount {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for TransactionSubAccount {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let s = serde_json::to_string(self).unwrap_or_else(|_| "UNKNOWN".to_string());
         write!(f, "{}", s.replace('"', ""))
     }

@@ -2,6 +2,8 @@
 
 use std::collections::HashMap;
 
+use crate::model;
+
 #[derive(thiserror::Error, Debug)]
 pub enum Error {
     // ---- Underlying libraries ----
@@ -34,18 +36,18 @@ pub enum Error {
 
     // ---- Requests and responses ----
     #[error("Order request build error: {0}")]
-    OrderRequestBuild(crate::model::trader::order_request::OrderRequestBuilderError),
+    OrderRequestBuild(model::trader::order_request::OrderRequestBuilderError),
     #[error("Quote error: {0:?}")]
-    Quote(crate::model::QuoteError),
+    Quote(model::QuoteError),
     #[error("Partial quote error: {error:?}, successfully retrieved {} quotes", responses.len())]
     PartialQuote {
-        error: crate::model::QuoteError,
-        responses: HashMap<String, crate::model::QuoteResponse>,
+        error: model::QuoteError,
+        responses: HashMap<String, model::QuoteResponse>,
     },
     #[error("Error response: {0}")]
-    Response(crate::model::ErrorResponse),
+    Response(model::ErrorResponse),
     #[error("Service error: {0}")]
-    Service(crate::model::ServiceError),
+    Service(model::ServiceError),
     /// A failure status whose body is not one of Schwab's error documents (a gateway error
     /// page, an empty body, ...).
     #[error("Unexpected HTTP {status} response: {body}")]
@@ -57,14 +59,14 @@ pub enum Error {
     Conversion(String),
 }
 
-impl From<crate::model::ServiceError> for Error {
-    fn from(error: crate::model::ServiceError) -> Self {
+impl From<model::ServiceError> for Error {
+    fn from(error: model::ServiceError) -> Self {
         Self::Service(error)
     }
 }
 
-impl From<crate::model::ErrorResponse> for Error {
-    fn from(error: crate::model::ErrorResponse) -> Self {
+impl From<model::ErrorResponse> for Error {
+    fn from(error: model::ErrorResponse) -> Self {
         Self::Response(error)
     }
 }

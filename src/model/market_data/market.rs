@@ -1,3 +1,4 @@
+use chrono::{DateTime, FixedOffset, NaiveDate};
 use serde::Deserialize;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -11,7 +12,7 @@ pub type Markets = HashMap<String, HashMap<String, Hours>>;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Hours {
-    pub date: chrono::NaiveDate,
+    pub date: NaiveDate,
     pub market_type: MarketType,
     pub exchange: Option<String>,
     pub category: Option<String>,
@@ -24,8 +25,8 @@ pub struct Hours {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Interval {
-    pub start: chrono::DateTime<chrono::FixedOffset>,
-    pub end: chrono::DateTime<chrono::FixedOffset>,
+    pub start: DateTime<FixedOffset>,
+    pub end: DateTime<FixedOffset>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]

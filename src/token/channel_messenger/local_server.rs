@@ -16,6 +16,7 @@ use http::StatusCode;
 use oauth2::CsrfToken;
 use std::{
     future::Future,
+    io,
     net::{SocketAddr, TcpListener},
     path::Path,
     result::Result,
@@ -44,11 +45,11 @@ const SERVER_SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(10);
 enum Callback {
     /// The browser came back with something that is not a usable authorization code.
     Invalid(Error),
-    /// The browser came back with a code. The browser is kept waiting for `outcome`, which
-    /// says whether the code was accepted.
+    /// The browser came back with a code. The browser is kept waiting for `exchange_result`,
+    /// which says whether the code was exchanged for a token (`true`) or not (`false`).
     Code {
         code: String,
-        outcome: oneshot::Sender<bool>,
+        exchange_result: oneshot::Sender<bool>,
     },
 }
 
@@ -150,10 +151,10 @@ impl LocalServerMessenger {
             tracing::error!(error = %e, addr = %addr, "failed to start local HTTPS server");
             Error::ChannelMessenger(format!("Failed to start local HTTPS server on {addr}: {e}"))
         })?;
-        let (callbacks, received) = async_channel::bounded(1);
+        let (callback_sender, callback_receiver) = async_channel::bounded(1);
         let router = app(AppState {
             csrf: context.csrf,
-            callbacks,
+            callback_sender,
         });
 
         let handle = Handle::new();
@@ -168,7 +169,7 @@ impl LocalServerMessenger {
 
         // Race the callback against server failures and an overall timeout.
         let callback = tokio::select! {
-            received = timeout(self.callback_timeout, received.recv()) => match received {
+            received = timeout(self.callback_timeout, callback_receiver.recv()) => match received {
                 Ok(Ok(callback)) => Ok(callback),
                 Ok(Err(e)) => Err(Error::ChannelMessenger(format!("Channel receive error: {e:?}"))),
                 Err(_) => {
@@ -183,11 +184,14 @@ impl LocalServerMessenger {
         };
 
         let result = match callback {
-            Ok(Callback::Code { code, outcome }) => {
+            Ok(Callback::Code {
+                code,
+                exchange_result,
+            }) => {
                 tracing::info!("authorization code received from callback");
                 let exchanged = auth.exchange(code).await;
                 // The browser has been waiting for this.
-                let _ = outcome.send(exchanged.is_ok());
+                let _ = exchange_result.send(exchanged.is_ok());
                 exchanged.map_err(Error::from)
             }
             Ok(Callback::Invalid(e)) => {
@@ -243,7 +247,7 @@ impl ChannelMessenger for LocalServerMessenger {
 }
 
 /// Why the server task ended before a callback arrived.
-fn server_stopped(stopped: Result<std::io::Result<()>, tokio::task::JoinError>) -> Error {
+fn server_stopped(stopped: Result<io::Result<()>, tokio::task::JoinError>) -> Error {
     match stopped {
         Ok(Ok(())) => Error::ChannelMessenger("Local HTTPS server stopped unexpectedly".into()),
         Ok(Err(e)) => Error::ChannelMessenger(format!("Local HTTPS server error: {e}")),
@@ -293,14 +297,14 @@ fn app(app_state: AppState) -> Router {
 #[derive(Debug, Clone, FromRef)]
 struct AppState {
     csrf: CsrfToken,
-    callbacks: Sender<Callback>,
+    callback_sender: Sender<Callback>,
 }
 
 #[instrument(skip_all)]
 async fn get_code(
     Query(query): Query<AuthRequest>,
     State(csrf): State<CsrfToken>,
-    State(callbacks): State<Sender<Callback>>,
+    State(callback_sender): State<Sender<Callback>>,
 ) -> Response {
     tracing::debug!("received OAuth callback request");
 
@@ -320,7 +324,7 @@ async fn get_code(
         Err(e) => {
             // Report it right away so the login can end instead of waiting for the timeout.
             tracing::warn!(error = %e, "invalid OAuth callback");
-            let _ = callbacks.try_send(Callback::Invalid(e));
+            let _ = callback_sender.try_send(Callback::Invalid(e));
             return (
                 StatusCode::BAD_REQUEST,
                 Html(
@@ -336,9 +340,12 @@ async fn get_code(
 
     // The code is only the first half of the login. Hold the browser until the token exchange
     // has finished, so the page can say how it really went.
-    let (outcome, outcome_rx) = oneshot::channel();
-    if callbacks
-        .try_send(Callback::Code { code, outcome })
+    let (exchange_result, exchange_result_receiver) = oneshot::channel();
+    if callback_sender
+        .try_send(Callback::Code {
+            code,
+            exchange_result,
+        })
         .is_err()
     {
         tracing::warn!("a login is already in progress or has ended");
@@ -350,7 +357,7 @@ async fn get_code(
     }
 
     // No answer (the login ended without one) gets a neutral page.
-    result_page(outcome_rx.await.ok()).into_response()
+    result_page(exchange_result_receiver.await.ok()).into_response()
 }
 
 fn result_page(success: Option<bool>) -> Html<&'static str> {
@@ -491,8 +498,8 @@ mod tests {
     // ---- the handler, without a network ------------------------------------------------
 
     /// Sends `/?{query}` to the router and returns what the login side would receive.
-    async fn callback(query: &str) -> (StatusCode, async_channel::Receiver<Callback>) {
-        let (callbacks, received) = async_channel::unbounded();
+    async fn request_callback(query: &str) -> (StatusCode, async_channel::Receiver<Callback>) {
+        let (callback_sender, callback_receiver) = async_channel::unbounded();
         let uri = Uri::builder()
             .path_and_query(format!("/?{query}"))
             .build()
@@ -500,14 +507,14 @@ mod tests {
 
         let state = AppState {
             csrf: CsrfToken::new("expected".to_string()),
-            callbacks,
+            callback_sender,
         };
         let response = app(state)
             .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
             .await
             .unwrap();
 
-        (response.status(), received)
+        (response.status(), callback_receiver)
     }
 
     #[test(tokio::test)]
@@ -519,12 +526,12 @@ mod tests {
             "code=&state=expected",               // empty code
             "error=access_denied&state=expected", // user pressed "Deny"
         ] {
-            let (status, received) = callback(query).await;
+            let (status, callback_receiver) = request_callback(query).await;
 
             assert_eq!(status, StatusCode::BAD_REQUEST, "query: {query:?}");
             assert!(
                 matches!(
-                    received.try_recv(),
+                    callback_receiver.try_recv(),
                     Ok(Callback::Invalid(Error::InvalidCallback(_)))
                 ),
                 "query: {query:?}"
@@ -535,22 +542,23 @@ mod tests {
     #[test(tokio::test)]
     async fn test_router_ignores_requests_that_are_not_callbacks() {
         for query in ["", "foo=bar", "favicon=1"] {
-            let (status, received) = callback(query).await;
+            let (status, callback_receiver) = request_callback(query).await;
 
             assert_eq!(status, StatusCode::BAD_REQUEST, "query: {query:?}");
             assert!(
-                received.try_recv().is_err(),
+                callback_receiver.try_recv().is_err(),
                 "nothing may be reported: {query:?}"
             );
         }
     }
 
-    /// Plays a good callback and answers the waiting browser with `outcome`.
-    async fn page_for(outcome: Option<bool>) -> String {
-        let (callbacks, received) = async_channel::unbounded();
+    /// Plays a good callback and answers the waiting browser as if the exchange
+    /// had `exchange_accepted` (`None`: nobody answers).
+    async fn page_for(exchange_accepted: Option<bool>) -> String {
+        let (callback_sender, callback_receiver) = async_channel::unbounded();
         let state = AppState {
             csrf: CsrfToken::new("expected".to_string()),
-            callbacks,
+            callback_sender,
         };
         let request = app(state).oneshot(
             Request::builder()
@@ -562,14 +570,14 @@ mod tests {
         let login_side = async {
             let Callback::Code {
                 code,
-                outcome: reply,
-            } = received.recv().await.unwrap()
+                exchange_result,
+            } = callback_receiver.recv().await.unwrap()
             else {
                 panic!("expected a code");
             };
             assert_eq!(code, "code");
-            if let Some(accepted) = outcome {
-                reply.send(accepted).unwrap();
+            if let Some(accepted) = exchange_accepted {
+                exchange_result.send(accepted).unwrap();
             } // otherwise the sender is dropped without an answer
         };
 
@@ -638,13 +646,16 @@ mod tests {
         port: u16,
         queries: &'static [&'static str],
     ) -> (Result<String, Error>, Vec<(StatusCode, String)>) {
-        let (answers_tx, answers_rx) = async_channel::unbounded();
+        let (browser_answers_sender, browser_answers_receiver) = async_channel::unbounded();
         let result = tokio::time::timeout(
             Duration::from_secs(30),
             messenger.login_via(auth, move |_url| async move {
                 tokio::spawn(async move {
                     for query in queries {
-                        answers_tx.send(https_get(port, query).await).await.unwrap();
+                        browser_answers_sender
+                            .send(https_get(port, query).await)
+                            .await
+                            .unwrap();
                     }
                 });
                 Ok(())
@@ -655,7 +666,7 @@ mod tests {
 
         // The login only ends once the browser has been answered.
         let mut answers = Vec::new();
-        while let Ok(answer) = answers_rx.try_recv() {
+        while let Ok(answer) = browser_answers_receiver.try_recv() {
             answers.push(answer);
         }
         (result, answers)

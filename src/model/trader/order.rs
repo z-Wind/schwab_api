@@ -1,3 +1,4 @@
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -12,14 +13,14 @@ pub struct Order {
     pub session: Session,
     pub duration: Duration,
     pub order_type: OrderType,
-    pub cancel_time: Option<chrono::DateTime<chrono::Utc>>,
+    pub cancel_time: Option<DateTime<Utc>>,
     pub complex_order_strategy_type: ComplexOrderStrategyType,
     pub quantity: Number,
     pub filled_quantity: Number,
     pub remaining_quantity: Number,
     pub requested_destination: RequestedDestination,
     pub destination_link_name: String,
-    pub release_time: Option<chrono::DateTime<chrono::Utc>>,
+    pub release_time: Option<DateTime<Utc>>,
     pub stop_price: Option<Number>,
     pub stop_price_link_basis: Option<StopPriceLinkBasis>,
     pub stop_price_link_type: Option<StopPriceLinkType>,
@@ -42,8 +43,8 @@ pub struct Order {
     #[serde(default)]
     pub editable: bool,
     pub status: Status,
-    pub entered_time: chrono::DateTime<chrono::Utc>,
-    pub close_time: Option<chrono::DateTime<chrono::Utc>>,
+    pub entered_time: DateTime<Utc>,
+    pub close_time: Option<DateTime<Utc>>,
     pub tag: Option<String>,
     pub account_number: i64,
     /// xml: `OrderedMap` { "name": "orderActivity", "wrapped": true }
@@ -88,7 +89,7 @@ pub struct ExecutionLeg {
     pub quantity: Number,
     pub mismarked_quantity: Number,
     pub instrument_id: i64,
-    pub time: chrono::DateTime<chrono::Utc>,
+    pub time: DateTime<Utc>,
 }
 
 /// The market session during which the order trade should be executed.

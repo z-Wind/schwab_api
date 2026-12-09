@@ -85,8 +85,7 @@ impl StdioMessenger {
 
             match Self::parse_input(&input, csrf) {
                 Ok(code) => return Ok(code),
-                Err(e) if attempt == MAX_ATTEMPTS => return Err(e),
-                Err(e) => {
+                Err(e) if attempt < MAX_ATTEMPTS => {
                     let message = format!(
                         "\nThat did not work: {e}\n\
                          Please copy the ENTIRE address from the browser's address bar \
@@ -95,6 +94,7 @@ impl StdioMessenger {
                     );
                     writer.write_all(message.as_bytes()).await?;
                 }
+                Err(e) => return Err(e),
             }
         }
 

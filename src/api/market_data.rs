@@ -1,6 +1,7 @@
 //! APIs to access Market Data
 //! [API Documentation](https://developer.schwab.com/products/trader-api--individual/details/specifications/Market%20Data%20Production)
 
+use chrono::{DateTime, NaiveDate, Utc};
 use reqwest::{Client, RequestBuilder};
 use std::collections::HashMap;
 use tracing::instrument;
@@ -14,7 +15,6 @@ use super::parameter::{
 use crate::api::Error;
 use crate::{Number, model};
 
-/// Get Quotes by list of symbols.
 /// Schwab answers a symbol it does not know with a `404` that has no body at all.
 ///
 /// Only that exact case becomes [`Error::Quote`]: a `404` with a body is some other failure and
@@ -36,6 +36,7 @@ fn unknown_symbol(error: Error, symbol: &str) -> Error {
     }
 }
 
+/// Get Quotes by list of symbols.
 #[derive(Debug)]
 pub struct GetQuotesRequest {
     req: RequestBuilder,
@@ -102,7 +103,7 @@ impl GetQuotesRequest {
         if let Some(ref fields) = self.fields {
             let field_strs = fields
                 .iter()
-                .map(super::parameter::QuoteField::as_str)
+                .map(QuoteField::as_str)
                 .collect::<Vec<_>>()
                 .join(",");
 
@@ -115,7 +116,7 @@ impl GetQuotesRequest {
             req = req.query(&[("indicative", indicative.to_string())]);
         }
 
-        tracing::debug!(field_count = %self.fields.as_ref().map_or(0, std::vec::Vec::len), "request built");
+        tracing::debug!(field_count = %self.fields.as_ref().map_or(0, Vec::len), "request built");
 
         req
     }
@@ -129,7 +130,7 @@ impl GetQuotesRequest {
 
         if let Some(e) = map.errors {
             tracing::warn!(
-                invalid_count = %e.invalid_symbols.as_ref().map_or(0, std::vec::Vec::len),
+                invalid_count = %e.invalid_symbols.as_ref().map_or(0, Vec::len),
                 valid_count = %map.responses.len(),
                 "quote response contains errors, returning partial data via Error::PartialQuote"
             );
@@ -203,7 +204,7 @@ impl GetQuoteRequest {
         if let Some(ref fields) = self.fields {
             let field_strs = fields
                 .iter()
-                .map(super::parameter::QuoteField::as_str)
+                .map(QuoteField::as_str)
                 .collect::<Vec<_>>()
                 .join(",");
 
@@ -212,7 +213,7 @@ impl GetQuoteRequest {
             }
         }
 
-        tracing::debug!(field_count = %self.fields.as_ref().map_or(0, std::vec::Vec::len), "request built");
+        tracing::debug!(field_count = %self.fields.as_ref().map_or(0, Vec::len), "request built");
 
         req
     }
@@ -283,11 +284,11 @@ pub struct GetOptionChainsRequest {
 
     /// From date
     // pattern: yyyy-MM-dd
-    from_date: Option<chrono::NaiveDate>,
+    from_date: Option<NaiveDate>,
 
     /// To date
     // pattern: yyyy-MM-dd
-    to_date: Option<chrono::NaiveDate>,
+    to_date: Option<NaiveDate>,
 
     /// Volatility to use in calculations.
     ///
@@ -407,14 +408,14 @@ impl GetOptionChainsRequest {
 
     #[allow(clippy::wrong_self_convention)]
     /// From date
-    pub fn from_date(&mut self, val: chrono::NaiveDate) -> &mut Self {
+    pub fn from_date(&mut self, val: NaiveDate) -> &mut Self {
         self.from_date = Some(val);
         self
     }
 
     #[allow(clippy::wrong_self_convention)]
     /// To date
-    pub fn to_date(&mut self, val: chrono::NaiveDate) -> &mut Self {
+    pub fn to_date(&mut self, val: NaiveDate) -> &mut Self {
         self.to_date = Some(val);
         self
     }
@@ -737,13 +738,13 @@ impl GetPriceHistoryRequest {
     }
 
     /// If not specified [`Self::start_date`] will be ([`Self::end_date`] - [`Self::period`]) excluding weekends and holidays.
-    pub fn start_date(&mut self, val: chrono::DateTime<chrono::Utc>) -> &mut Self {
+    pub fn start_date(&mut self, val: DateTime<Utc>) -> &mut Self {
         self.start_date = Some(val.timestamp_millis());
         self
     }
 
     /// If not specified, the [`Self::end_date`] will default to the market close of previous business day.
-    pub fn end_date(&mut self, val: chrono::DateTime<chrono::Utc>) -> &mut Self {
+    pub fn end_date(&mut self, val: DateTime<Utc>) -> &mut Self {
         self.end_date = Some(val.timestamp_millis());
         self
     }
@@ -911,7 +912,7 @@ pub struct GetMarketsRequest {
     ///
     /// It will default to current day if not entered.
     // Date format:YYYY-MM-DD
-    date: Option<chrono::NaiveDate>,
+    date: Option<NaiveDate>,
 }
 
 impl GetMarketsRequest {
@@ -936,7 +937,7 @@ impl GetMarketsRequest {
     /// Valid date range is from currentdate to 1 year from today.
     ///
     /// It will default to current day if not entered.
-    pub fn date(&mut self, val: chrono::NaiveDate) -> &mut Self {
+    pub fn date(&mut self, val: NaiveDate) -> &mut Self {
         self.date = Some(val);
         self
     }
@@ -948,7 +949,7 @@ impl GetMarketsRequest {
         let markets_param = self
             .markets
             .iter()
-            .map(std::convert::AsRef::as_ref)
+            .map(AsRef::as_ref)
             .collect::<Vec<_>>()
             .join(",");
 
@@ -989,7 +990,7 @@ pub struct GetMarketRequest {
     ///
     /// It will default to current day if not entered.
     // Date format:YYYY-MM-DD
-    date: Option<chrono::NaiveDate>,
+    date: Option<NaiveDate>,
 }
 
 impl GetMarketRequest {
@@ -1016,7 +1017,7 @@ impl GetMarketRequest {
     /// Valid date range is from currentdate to 1 year from today.
     ///
     /// It will default to current day if not entered.
-    pub fn date(&mut self, val: chrono::NaiveDate) -> &mut Self {
+    pub fn date(&mut self, val: NaiveDate) -> &mut Self {
         self.date = Some(val);
         self
     }
@@ -1130,11 +1131,11 @@ impl GetInstrumentRequest {
         tracing::debug!("sending instrument request");
 
         let cusip_id = self.cusip_id.clone();
-        let mut data: model::Instruments =
+        let data: model::Instruments =
             fetch::<_, model::ErrorResponse>(self.build(), "Instruments").await?;
 
-        let count = data.instruments.len();
-        let instrument = if data.instruments.is_empty() {
+        let mut instruments = data.instruments.into_iter();
+        let Some(instrument) = instruments.next() else {
             tracing::warn!(cusip = %cusip_id, "no instruments found for the given CUSIP");
 
             return Err(Error::Quote(model::QuoteError {
@@ -1142,12 +1143,10 @@ impl GetInstrumentRequest {
                 invalid_cusips: Some(vec![cusip_id]),
                 invalid_ssids: None,
             }));
-        } else {
-            data.instruments.remove(0)
         };
 
         tracing::info!(
-            remaining_results = %(count - 1),
+            remaining_results = instruments.len(),
             cusip = %cusip_id,
             "instrument retrieved successfully"
         );
@@ -1652,8 +1651,8 @@ mod tests {
         let interval = to_number(1.1);
         let strike = to_number(2.2);
         let range = "ITM".to_string();
-        let from_date = chrono::NaiveDate::from_ymd_opt(2015, 3, 14).unwrap();
-        let to_date = chrono::NaiveDate::from_ymd_opt(2015, 5, 14).unwrap();
+        let from_date = NaiveDate::from_ymd_opt(2015, 3, 14).unwrap();
+        let to_date = NaiveDate::from_ymd_opt(2015, 5, 14).unwrap();
         let volatility = to_number(3.3);
         let underlying_price = to_number(4.4);
         let interest_rate = to_number(5.5);
@@ -1828,17 +1827,17 @@ mod tests {
         let period = 1;
         let frequency_type = FrequencyType::Minute;
         let frequency = 2;
-        let start_date = chrono::NaiveDate::from_ymd_opt(2015, 1, 1)
+        let start_date = NaiveDate::from_ymd_opt(2015, 1, 1)
             .unwrap()
             .and_hms_milli_opt(0, 0, 1, 444)
             .unwrap()
-            .and_local_timezone(chrono::Utc)
+            .and_local_timezone(Utc)
             .unwrap();
-        let end_date = chrono::NaiveDate::from_ymd_opt(2016, 1, 1)
+        let end_date = NaiveDate::from_ymd_opt(2016, 1, 1)
             .unwrap()
             .and_hms_milli_opt(0, 0, 1, 444)
             .unwrap()
-            .and_local_timezone(chrono::Utc)
+            .and_local_timezone(Utc)
             .unwrap();
         let need_extended_hours_data = true;
         let need_previous_close = false;
@@ -1983,7 +1982,7 @@ mod tests {
 
         // define parameter
         let markets = vec![Market::Equity, Market::Option];
-        let date = chrono::NaiveDate::from_ymd_opt(2015, 3, 14).unwrap();
+        let date = NaiveDate::from_ymd_opt(2015, 3, 14).unwrap();
 
         // Create a mock
         let mock = server
@@ -2035,7 +2034,7 @@ mod tests {
 
         // define parameter
         let market_id = Market::Equity;
-        let date = chrono::NaiveDate::from_ymd_opt(2015, 3, 14).unwrap();
+        let date = NaiveDate::from_ymd_opt(2015, 3, 14).unwrap();
 
         // Create a mock
         let mock = server

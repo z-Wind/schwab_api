@@ -1,6 +1,7 @@
 //! APIs to access Account Balances & Positions, to perform trading activities
 //! [API Documentation](https://developer.schwab.com/products/trader-api--individual/details/specifications/Retail%20Trader%20API%20Production)
 
+use chrono::{DateTime, Utc};
 use reqwest::{Client, RequestBuilder, StatusCode, header::HeaderMap};
 use tracing::instrument;
 
@@ -197,13 +198,13 @@ pub struct GetAccountOrdersRequest {
     ///
     /// `to_entered_time` must also be set.
     // Valid ISO-8601 formats are :  yyyy-MM-dd'T'HH:mm:ss.SSSZ
-    from_entered_time: chrono::DateTime<chrono::Utc>,
+    from_entered_time: DateTime<Utc>,
 
     /// Specifies that no orders entered after this time should be returned.
     ///
     /// `from_entered_time` must also be set.
     // Valid ISO-8601 formats are :  yyyy-MM-dd'T'HH:mm:ss.SSSZ.
-    to_entered_time: chrono::DateTime<chrono::Utc>,
+    to_entered_time: DateTime<Utc>,
 
     /// Specifies that only orders of this status should be returned.
     ///
@@ -220,8 +221,8 @@ impl GetAccountOrdersRequest {
         client: &Client,
         access_token: String,
         account_number: String,
-        from_entered_time: chrono::DateTime<chrono::Utc>,
-        to_entered_time: chrono::DateTime<chrono::Utc>,
+        from_entered_time: DateTime<Utc>,
+        to_entered_time: DateTime<Utc>,
     ) -> Self {
         let req = client
             .get(Self::endpoint(account_number.clone()).url())
@@ -232,8 +233,8 @@ impl GetAccountOrdersRequest {
     fn new_with(
         req: RequestBuilder,
         account_number: String,
-        from_entered_time: chrono::DateTime<chrono::Utc>,
-        to_entered_time: chrono::DateTime<chrono::Utc>,
+        from_entered_time: DateTime<Utc>,
+        to_entered_time: DateTime<Utc>,
     ) -> Self {
         Self {
             req,
@@ -594,13 +595,13 @@ pub struct GetAccountsOrdersRequest {
     ///
     /// `to_entered_time` must also be set.
     // Valid ISO-8601 formats are- yyyy-MM-dd'T'HH:mm:ss.SSSZ
-    from_entered_time: chrono::DateTime<chrono::Utc>,
+    from_entered_time: DateTime<Utc>,
 
     /// Specifies that no orders entered after this time should be returned.
     ///
     /// `from_entered_time` must also be set.
     // Valid ISO-8601 formats are - yyyy-MM-dd'T'HH:mm:ss.SSSZ.
-    to_entered_time: chrono::DateTime<chrono::Utc>,
+    to_entered_time: DateTime<Utc>,
 
     /// Specifies that only orders of this status should be returned.
     ///
@@ -616,8 +617,8 @@ impl GetAccountsOrdersRequest {
     pub(crate) fn new(
         client: &Client,
         access_token: String,
-        from_entered_time: chrono::DateTime<chrono::Utc>,
-        to_entered_time: chrono::DateTime<chrono::Utc>,
+        from_entered_time: DateTime<Utc>,
+        to_entered_time: DateTime<Utc>,
     ) -> Self {
         let req = client.get(Self::endpoint().url()).bearer_auth(access_token);
         Self::new_with(req, from_entered_time, to_entered_time)
@@ -625,8 +626,8 @@ impl GetAccountsOrdersRequest {
 
     fn new_with(
         req: RequestBuilder,
-        from_entered_time: chrono::DateTime<chrono::Utc>,
-        to_entered_time: chrono::DateTime<chrono::Utc>,
+        from_entered_time: DateTime<Utc>,
+        to_entered_time: DateTime<Utc>,
     ) -> Self {
         Self {
             req,
@@ -755,13 +756,13 @@ pub struct GetAccountTransactions {
     ///
     /// [`Self::end_date`] must also be set.
     // Valid ISO-8601 formats are : yyyy-MM-dd'T'HH:mm:ss.SSSZ
-    start_date: chrono::DateTime<chrono::Utc>,
+    start_date: DateTime<Utc>,
 
     /// Specifies that no transactions entered after this time should be returned.
     ///
     /// [`Self::start_date`] must also be set.
     // Valid ISO-8601 formats are : yyyy-MM-dd'T'HH:mm:ss.SSSZ.
-    end_date: chrono::DateTime<chrono::Utc>,
+    end_date: DateTime<Utc>,
 
     /// It filters all the transaction activities based on the symbol specified.
     // NOTE: If there is any special character in the symbol, please send th encoded value.
@@ -782,8 +783,8 @@ impl GetAccountTransactions {
         client: &Client,
         access_token: String,
         account_number: String,
-        start_date: chrono::DateTime<chrono::Utc>,
-        end_date: chrono::DateTime<chrono::Utc>,
+        start_date: DateTime<Utc>,
+        end_date: DateTime<Utc>,
         types: Vec<TransactionType>,
     ) -> Self {
         let req = client
@@ -795,8 +796,8 @@ impl GetAccountTransactions {
     fn new_with(
         req: RequestBuilder,
         account_number: String,
-        start_date: chrono::DateTime<chrono::Utc>,
-        end_date: chrono::DateTime<chrono::Utc>,
+        start_date: DateTime<Utc>,
+        end_date: DateTime<Utc>,
         types: Vec<TransactionType>,
     ) -> Self {
         Self {
@@ -947,6 +948,7 @@ mod tests {
     use crate::to_number;
 
     use super::*;
+    use chrono::NaiveDate;
 
     #[test(tokio::test)]
     async fn test_parse_order_id_from_headers() {
@@ -1145,17 +1147,17 @@ mod tests {
         // define parameter
         let account_number = "account_number".to_string();
         let max_results = 10;
-        let from_entered_time = chrono::NaiveDate::from_ymd_opt(2015, 1, 1)
+        let from_entered_time = NaiveDate::from_ymd_opt(2015, 1, 1)
             .unwrap()
             .and_hms_milli_opt(0, 0, 1, 444)
             .unwrap()
-            .and_local_timezone(chrono::Utc)
+            .and_local_timezone(Utc)
             .unwrap();
-        let to_entered_time = chrono::NaiveDate::from_ymd_opt(2015, 1, 1)
+        let to_entered_time = NaiveDate::from_ymd_opt(2015, 1, 1)
             .unwrap()
             .and_hms_milli_opt(0, 0, 1, 444)
             .unwrap()
-            .and_local_timezone(chrono::Utc)
+            .and_local_timezone(Utc)
             .unwrap();
         let status = Status::AwaitingParentOrder;
 
@@ -1425,17 +1427,17 @@ mod tests {
 
         // define parameter
         let max_results = 10;
-        let from_entered_time = chrono::NaiveDate::from_ymd_opt(2015, 1, 1)
+        let from_entered_time = NaiveDate::from_ymd_opt(2015, 1, 1)
             .unwrap()
             .and_hms_milli_opt(0, 0, 1, 444)
             .unwrap()
-            .and_local_timezone(chrono::Utc)
+            .and_local_timezone(Utc)
             .unwrap();
-        let to_entered_time = chrono::NaiveDate::from_ymd_opt(2015, 1, 1)
+        let to_entered_time = NaiveDate::from_ymd_opt(2015, 1, 1)
             .unwrap()
             .and_hms_milli_opt(0, 0, 1, 444)
             .unwrap()
-            .and_local_timezone(chrono::Utc)
+            .and_local_timezone(Utc)
             .unwrap();
         let status = Status::AwaitingParentOrder;
 
@@ -1606,17 +1608,17 @@ mod tests {
 
         // define parameter
         let account_number = "account_number".to_string();
-        let start_date = chrono::NaiveDate::from_ymd_opt(2015, 1, 1)
+        let start_date = NaiveDate::from_ymd_opt(2015, 1, 1)
             .unwrap()
             .and_hms_milli_opt(0, 0, 1, 444)
             .unwrap()
-            .and_local_timezone(chrono::Utc)
+            .and_local_timezone(Utc)
             .unwrap();
-        let end_date = chrono::NaiveDate::from_ymd_opt(2016, 1, 1)
+        let end_date = NaiveDate::from_ymd_opt(2016, 1, 1)
             .unwrap()
             .and_hms_milli_opt(0, 0, 1, 444)
             .unwrap()
-            .and_local_timezone(chrono::Utc)
+            .and_local_timezone(Utc)
             .unwrap();
         let symbol = "VTI".to_string();
         let types = vec![TransactionType::ReceiveAndDeliver, TransactionType::Trade];

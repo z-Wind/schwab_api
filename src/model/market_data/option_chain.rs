@@ -1,3 +1,4 @@
+use chrono::{DateTime, FixedOffset, Utc};
 use serde::Deserialize;
 use serde::Serialize;
 use serde_with::{TimestampMilliSeconds, serde_as};
@@ -62,7 +63,7 @@ pub struct Underlying {
     pub symbol: String,
     pub total_volume: u64,
     #[serde_as(as = "TimestampMilliSeconds<i64>")]
-    pub trade_time: chrono::DateTime<chrono::Utc>,
+    pub trade_time: DateTime<Utc>,
 }
 
 #[serde_as]
@@ -90,11 +91,11 @@ pub struct OptionContract {
     pub close_price: Number,
     pub total_volume: u64,
     #[serde_as(as = "Option<TimestampMilliSeconds<i64>>")]
-    pub trade_date: Option<chrono::DateTime<chrono::Utc>>,
+    pub trade_date: Option<DateTime<Utc>>,
     #[serde_as(as = "TimestampMilliSeconds<i64>")]
-    pub quote_time_in_long: chrono::DateTime<chrono::Utc>,
+    pub quote_time_in_long: DateTime<Utc>,
     #[serde_as(as = "TimestampMilliSeconds<i64>")]
-    pub trade_time_in_long: chrono::DateTime<chrono::Utc>,
+    pub trade_time_in_long: DateTime<Utc>,
     pub net_change: Number,
     pub volatility: Number,
     pub delta: Number,
@@ -111,11 +112,11 @@ pub struct OptionContract {
     pub is_non_standard: Option<bool>,
     pub option_deliverables_list: Vec<OptionDeliverable>,
     pub strike_price: Number,
-    pub expiration_date: chrono::DateTime<chrono::FixedOffset>,
+    pub expiration_date: DateTime<FixedOffset>,
     pub days_to_expiration: i64,
     pub expiration_type: ExpirationType,
     #[serde_as(as = "TimestampMilliSeconds<i64>")]
-    pub last_trading_day: chrono::DateTime<chrono::Utc>,
+    pub last_trading_day: DateTime<Utc>,
     pub multiplier: Number,
     pub settlement_type: SettlementType,
     pub deliverable_note: String,

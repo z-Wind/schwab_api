@@ -1,3 +1,4 @@
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde::Serialize;
 use serde_with::{TimestampMilliSeconds, serde_as};
@@ -127,7 +128,7 @@ pub struct QuoteFutureOption {
     ///
     /// Last quote time in milliseconds since Epoch
     #[serde_as(as = "TimestampMilliSeconds<i64>")]
-    pub quote_time: chrono::DateTime<chrono::Utc>,
+    pub quote_time: DateTime<Utc>,
 
     /// example: Normal
     ///
@@ -158,7 +159,7 @@ pub struct QuoteFutureOption {
     ///
     /// Last trade time in milliseconds since Epoch
     #[serde_as(as = "TimestampMilliSeconds<i64>")]
-    pub trade_time: chrono::DateTime<chrono::Utc>,
+    pub trade_time: DateTime<Utc>,
 }
 
 /// Reference data of Future Option security
@@ -189,7 +190,7 @@ pub struct ReferenceFutureOption {
 
     /// date of expiration in long
     #[serde_as(as = "TimestampMilliSeconds<i64>")]
-    pub expiration_date: chrono::DateTime<chrono::Utc>,
+    pub expiration_date: DateTime<Utc>,
 
     /// Style of expiration
     pub expiration_style: String,

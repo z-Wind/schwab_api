@@ -81,7 +81,7 @@ mod tests {
 
     use crate::token::channel_messenger::{
         local_server::LocalServerMessenger,
-        mock::{Answer, MockAuth, MockMessenger},
+        mock::{Answer, MockAuth, MockMessenger, Step},
         stdio_messenger::StdioMessenger,
     };
 
@@ -184,11 +184,7 @@ mod tests {
         assert_eq!(messenger.login(&auth).await.unwrap(), "first");
 
         // The next login is not stuck on the secondary messenger.
-        messenger
-            .default
-            .push(crate::token::channel_messenger::mock::Step::Deliver(
-                "second",
-            ));
+        messenger.default.push(Step::Deliver("second"));
         assert_eq!(messenger.login(&auth).await.unwrap(), "second");
         assert_eq!(messenger.default.logins(), 2);
         assert_eq!(messenger.other.logins(), 1);

@@ -1,3 +1,4 @@
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -27,8 +28,8 @@ pub struct OrderStrategy {
     pub account_number: String,
     pub advanced_order_type: AdvancedOrderType,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub close_time: Option<chrono::DateTime<chrono::Utc>>,
-    pub entered_time: chrono::DateTime<chrono::Utc>,
+    pub close_time: Option<DateTime<Utc>>,
+    pub entered_time: DateTime<Utc>,
     pub order_balance: OrderBalance,
     pub order_strategy_type: OrderStrategyType,
     pub order_version: i64,

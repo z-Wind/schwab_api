@@ -6,7 +6,9 @@ mod oauth;
 mod store;
 
 use reqwest::Client;
+use std::fs;
 use std::future::Future;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use tokio::sync::Mutex;
 use tracing::instrument;
@@ -243,9 +245,9 @@ impl<CM: ChannelMessenger> Tokener for TokenChecker<CM> {
 
         // An empty token is neither valid nor refreshable, so the next use logs in again.
         *token = Token::default();
-        match std::fs::remove_file(&self.path) {
+        match fs::remove_file(&self.path) {
             Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => {
                 tracing::error!(error = %e, "failed to delete the token file after revoking");
                 return Err(Error::Token(format!(

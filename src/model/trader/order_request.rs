@@ -1,3 +1,4 @@
+use chrono::{DateTime, Utc};
 use derive_builder::Builder;
 use serde::Deserialize;
 use serde::Serialize;
@@ -35,13 +36,13 @@ pub struct OrderRequest {
     pub session: Option<Session>,
     pub duration: Option<Duration>,
     pub order_type: Option<OrderTypeRequest>,
-    pub cancel_time: Option<chrono::DateTime<chrono::Utc>>,
+    pub cancel_time: Option<DateTime<Utc>>,
     pub complex_order_strategy_type: Option<ComplexOrderStrategyType>,
     pub quantity: Option<Number>,
     pub filled_quantity: Option<Number>,
     pub remaining_quantity: Option<Number>,
     pub destination_link_name: Option<String>,
-    pub release_time: Option<chrono::DateTime<chrono::Utc>>,
+    pub release_time: Option<DateTime<Utc>>,
     pub stop_price: Option<Number>,
     pub stop_price_link_basis: Option<StopPriceLinkBasis>,
     pub stop_price_link_type: Option<StopPriceLinkType>,
@@ -64,8 +65,8 @@ pub struct OrderRequest {
     #[serde(default)]
     pub editable: bool,
     pub status: Option<Status>,
-    pub entered_time: Option<chrono::DateTime<chrono::Utc>>,
-    pub close_time: Option<chrono::DateTime<chrono::Utc>>,
+    pub entered_time: Option<DateTime<Utc>>,
+    pub close_time: Option<DateTime<Utc>>,
     pub account_number: Option<i64>,
     /// xml: `OrderedMap` { "name": "orderActivity", "wrapped": true }
     pub order_activity_collection: Option<Vec<OrderActivity>>,

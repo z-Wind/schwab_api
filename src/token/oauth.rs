@@ -8,7 +8,7 @@ use oauth2::{
 };
 use oauth2_reqwest::ReqwestClient;
 use reqwest::Client;
-use std::{future::Future, time::Duration};
+use std::{future::Future, io, time::Duration};
 use tracing::instrument;
 use url::Url;
 
@@ -136,8 +136,10 @@ fn is_network_failure<TE: ErrorResponse + 'static>(
 pub(super) struct OAuthClient {
     oauth2_client:
         BasicClient<EndpointSet, EndpointNotSet, EndpointNotSet, EndpointSet, EndpointSet>,
+    /// The HTTP client `oauth2` sends its requests with. It wraps the same `reqwest` client as
+    /// `http`, but offers nothing to send a plain request with.
     async_client: ReqwestClient,
-    /// Used for the reachability check before a login is started.
+    /// The same `reqwest` client, for the reachability check before a login is started.
     http: Client,
     token_endpoint: Url,
     redirect_url: Url,
@@ -152,15 +154,16 @@ impl OAuthClient {
         redirect_url: String,
         http: Client,
     ) -> Result<Self, Error> {
-        let auth_url = AuthUrl::new(SCHWAB_AUTH_URL.to_string()).expect("Invalid SCHWAB_AUTH_URL");
+        let auth_url =
+            AuthUrl::new(SCHWAB_AUTH_URL.to_string()).expect("SCHWAB_AUTH_URL is a valid URL");
         let token_url =
-            TokenUrl::new(SCHWAB_TOKEN_URL.to_string()).expect("Invalid SCHWAB_TOKEN_URL");
+            TokenUrl::new(SCHWAB_TOKEN_URL.to_string()).expect("SCHWAB_TOKEN_URL is a valid URL");
         // `.../oauth/token` sits next to `.../oauth/revoke`.
         let revocation_url = RevocationUrl::from_url(
             token_url
                 .url()
                 .join("revoke")
-                .expect("SCHWAB_TOKEN_URL is a valid base URL"),
+                .expect("SCHWAB_TOKEN_URL can be joined with a relative path"),
         );
 
         Self::with_endpoints(
@@ -222,8 +225,8 @@ impl OAuthClient {
         tokio::time::timeout(self.request_timeout, request)
             .await
             .unwrap_or_else(|_| {
-                let timed_out = std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
+                let timed_out = io::Error::new(
+                    io::ErrorKind::TimedOut,
                     format!(
                         "no answer within {} seconds",
                         self.request_timeout.as_secs()

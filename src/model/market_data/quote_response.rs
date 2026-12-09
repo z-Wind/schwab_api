@@ -8,6 +8,7 @@ pub mod mutual_fund;
 pub mod option;
 pub mod quote_error;
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -113,7 +114,7 @@ impl QuoteResponse {
 
     /// Returns the last ask time in Utc format
     #[must_use]
-    pub fn ask_time(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+    pub fn ask_time(&self) -> Option<DateTime<Utc>> {
         match self {
             QuoteResponse::Equity(x) => Some(x.quote.ask_time),
             QuoteResponse::Future(x) => Some(x.quote.ask_time),
@@ -154,7 +155,7 @@ impl QuoteResponse {
 
     /// Returns the last bid time in Utc format
     #[must_use]
-    pub fn bid_time(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+    pub fn bid_time(&self) -> Option<DateTime<Utc>> {
         match self {
             QuoteResponse::Equity(x) => Some(x.quote.bid_time),
             QuoteResponse::Future(x) => Some(x.quote.bid_time),
@@ -268,7 +269,7 @@ impl QuoteResponse {
 
     /// Returns the time of the latest quote in Utc format
     #[must_use]
-    pub fn quote_time(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+    pub fn quote_time(&self) -> Option<DateTime<Utc>> {
         match self {
             QuoteResponse::Equity(x) => Some(x.quote.quote_time),
             QuoteResponse::Forex(x) => Some(x.quote.quote_time),
@@ -281,7 +282,7 @@ impl QuoteResponse {
 
     /// Returns the time of the last trade in Utc format
     #[must_use]
-    pub fn trade_time(&self) -> chrono::DateTime<chrono::Utc> {
+    pub fn trade_time(&self) -> DateTime<Utc> {
         match self {
             QuoteResponse::Equity(x) => x.quote.trade_time,
             QuoteResponse::Forex(x) => x.quote.trade_time,
@@ -384,13 +385,13 @@ mod tests {
         assert_number_eq!(to_number(189.92), result.ask_price().unwrap());
         assert_eq!(1, result.ask_size().unwrap());
         assert_eq!(
-            chrono::DateTime::from_timestamp_millis(1_715_990_363_904).unwrap(),
+            DateTime::from_timestamp_millis(1_715_990_363_904).unwrap(),
             result.ask_time().unwrap()
         );
         assert_number_eq!(to_number(189.9), result.bid_price().unwrap());
         assert_eq!(6, result.bid_size().unwrap());
         assert_eq!(
-            chrono::DateTime::from_timestamp_millis(1_715_990_363_904).unwrap(),
+            DateTime::from_timestamp_millis(1_715_990_363_904).unwrap(),
             result.bid_time().unwrap()
         );
         assert_number_eq!(to_number(189.84), result.close_price());
@@ -401,11 +402,11 @@ mod tests {
         assert_number_eq!(to_number(0.06), result.net_change());
         assert_number_eq!(to_number(189.51), result.open_price().unwrap());
         assert_eq!(
-            chrono::DateTime::from_timestamp_millis(1_715_990_363_904).unwrap(),
+            DateTime::from_timestamp_millis(1_715_990_363_904).unwrap(),
             result.quote_time().unwrap()
         );
         assert_eq!(
-            chrono::DateTime::from_timestamp_millis(1_715_990_395_834).unwrap(),
+            DateTime::from_timestamp_millis(1_715_990_395_834).unwrap(),
             result.trade_time()
         );
         assert_eq!(41_282_925, result.total_volume().unwrap());
@@ -433,13 +434,13 @@ mod tests {
         assert_number_eq!(to_number(362.8), result.ask_price().unwrap());
         assert_eq!(680, result.ask_size().unwrap());
         assert_eq!(
-            chrono::DateTime::from_timestamp_millis(1_779_321_572_821).unwrap(),
+            DateTime::from_timestamp_millis(1_779_321_572_821).unwrap(),
             result.ask_time().unwrap()
         );
         assert_number_eq!(to_number(362.53), result.bid_price().unwrap());
         assert_eq!(40, result.bid_size().unwrap());
         assert_eq!(
-            chrono::DateTime::from_timestamp_millis(1_779_321_587_121).unwrap(),
+            DateTime::from_timestamp_millis(1_779_321_587_121).unwrap(),
             result.bid_time().unwrap()
         );
         assert_number_eq!(to_number(360.06), result.close_price());
@@ -450,11 +451,11 @@ mod tests {
         assert_number_eq!(to_number(2.64), result.net_change());
         assert_number_eq!(to_number(361.2), result.open_price().unwrap());
         assert_eq!(
-            chrono::DateTime::from_timestamp_millis(1_779_321_587_121).unwrap(),
+            DateTime::from_timestamp_millis(1_779_321_587_121).unwrap(),
             result.quote_time().unwrap()
         );
         assert_eq!(
-            chrono::DateTime::from_timestamp_millis(1_779_321_597_093).unwrap(),
+            DateTime::from_timestamp_millis(1_779_321_597_093).unwrap(),
             result.trade_time()
         );
         assert_eq!(3_152_983, result.total_volume().unwrap());

@@ -1,3 +1,4 @@
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_with::skip_serializing_none;
 
@@ -241,7 +242,7 @@ pub struct AccountFixedIncome {
     #[serde(flatten)]
     pub accounts_base_instrument: AccountsBaseInstrument,
 
-    pub maturity_date: chrono::DateTime<chrono::Utc>,
+    pub maturity_date: DateTime<Utc>,
     pub factor: Number,
     pub variable_rate: Number,
 }
