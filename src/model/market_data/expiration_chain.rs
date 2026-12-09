@@ -1,3 +1,4 @@
+use chrono::NaiveDate;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -27,7 +28,7 @@ pub struct Expiration {
 
     // Fields not explicitly defined in the official schema
     // ===================================================
-    pub expiration_date: chrono::NaiveDate,
+    pub expiration_date: NaiveDate,
     // ===================================================
 }
 

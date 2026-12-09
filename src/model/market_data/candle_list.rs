@@ -1,3 +1,4 @@
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde::Serialize;
 use serde_with::{TimestampMilliSeconds, serde_as};
@@ -15,9 +16,9 @@ pub struct CandleList {
     pub empty: Option<bool>,
     pub previous_close: Option<Number>,
     #[serde_as(as = "Option<TimestampMilliSeconds<i64>>")]
-    pub previous_close_date: Option<chrono::DateTime<chrono::Utc>>,
+    pub previous_close_date: Option<DateTime<Utc>>,
     #[serde(rename = "previousCloseDateISO8601")]
-    pub previous_close_date_iso8601: Option<chrono::DateTime<chrono::Utc>>,
+    pub previous_close_date_iso8601: Option<DateTime<Utc>>,
     pub symbol: String,
 }
 
@@ -34,9 +35,9 @@ pub struct Candle {
     pub close: Number,
     pub volume: u64,
     #[serde_as(as = "TimestampMilliSeconds<i64>")]
-    pub datetime: chrono::DateTime<chrono::Utc>,
+    pub datetime: DateTime<Utc>,
     #[serde(rename = "dateTimeISO8601")]
-    pub datetime_iso8601: Option<chrono::DateTime<chrono::Utc>>,
+    pub datetime_iso8601: Option<DateTime<Utc>>,
 }
 
 #[cfg(test)]

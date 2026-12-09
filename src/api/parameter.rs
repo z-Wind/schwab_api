@@ -190,8 +190,9 @@ pub enum Status {
 /// Specifies that only transactions of this status should be returned.
 ///
 /// Available values : `TRADE`, `RECEIVE_AND_DELIVER`, `DIVIDEND_OR_INTEREST`, `ACH_RECEIPT`, `ACH_DISBURSEMENT`, `CASH_RECEIPT`, `CASH_DISBURSEMENT`, `ELECTRONIC_FUND`, `WIRE_OUT`, `WIRE_IN`, `JOURNAL`, `MEMORANDUM`, `MARGIN_CALL`, `MONEY_MARKET`, `SMA_ADJUSTMENT`
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, AsRefStr)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+#[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
 pub enum TransactionType {
     Trade,
     ReceiveAndDeliver,
@@ -208,4 +209,66 @@ pub enum TransactionType {
     MarginCall,
     MoneyMarket,
     SmaAdjustment,
+}
+
+impl TransactionType {
+    /// Every transaction type.
+    pub const ALL: [Self; 15] = [
+        Self::Trade,
+        Self::ReceiveAndDeliver,
+        Self::DividendOrInterest,
+        Self::AchReceipt,
+        Self::AchDisbursement,
+        Self::CashReceipt,
+        Self::CashDisbursement,
+        Self::ElectronicFund,
+        Self::WireOut,
+        Self::WireIn,
+        Self::Journal,
+        Self::Memorandum,
+        Self::MarginCall,
+        Self::MoneyMarket,
+        Self::SmaAdjustment,
+    ];
+
+    /// The `types` query value: the wire names joined by commas, as Schwab accepts several.
+    /// No type at all means every type, since Schwab requires the parameter.
+    pub(crate) fn query_value(types: &[Self]) -> String {
+        let types = if types.is_empty() {
+            &Self::ALL[..]
+        } else {
+            types
+        };
+        types
+            .iter()
+            .map(AsRef::as_ref)
+            .collect::<Vec<&str>>()
+            .join(",")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_transaction_types_are_joined_by_commas() {
+        let types = [TransactionType::Trade, TransactionType::DividendOrInterest];
+
+        assert_eq!(
+            TransactionType::query_value(&types),
+            "TRADE,DIVIDEND_OR_INTEREST"
+        );
+    }
+
+    #[test]
+    fn test_no_transaction_type_means_all_of_them() {
+        let all = TransactionType::query_value(&[]);
+
+        assert_eq!(all.split(',').count(), TransactionType::ALL.len());
+        assert!(
+            all.starts_with("TRADE,") && all.ends_with(",SMA_ADJUSTMENT"),
+            "{all}"
+        );
+    }
 }

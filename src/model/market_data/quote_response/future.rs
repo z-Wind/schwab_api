@@ -1,3 +1,4 @@
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde::Serialize;
 use serde_with::{TimestampMilliSeconds, serde_as};
@@ -54,7 +55,7 @@ pub struct QuoteFuture {
     ///
     /// Last ask time in milliseconds since Epoch
     #[serde_as(as = "TimestampMilliSeconds<i64>")]
-    pub ask_time: chrono::DateTime<chrono::Utc>,
+    pub ask_time: DateTime<Utc>,
 
     /// example: XNYS
     ///
@@ -76,7 +77,7 @@ pub struct QuoteFuture {
     ///
     /// Last bid time in milliseconds since Epoch
     #[serde_as(as = "TimestampMilliSeconds<i64>")]
-    pub bid_time: chrono::DateTime<chrono::Utc>,
+    pub bid_time: DateTime<Utc>,
 
     /// example: 4123
     ///
@@ -136,7 +137,7 @@ pub struct QuoteFuture {
     ///
     /// Last quote time in milliseconds since Epoch
     #[serde_as(as = "TimestampMilliSeconds<i64>")]
-    pub quote_time: chrono::DateTime<chrono::Utc>,
+    pub quote_time: DateTime<Utc>,
 
     /// example: false
     ///
@@ -152,7 +153,7 @@ pub struct QuoteFuture {
     ///
     /// settlement time in milliseconds since Epoch
     #[serde_as(as = "TimestampMilliSeconds<i64>")]
-    pub settle_time: chrono::DateTime<chrono::Utc>,
+    pub settle_time: DateTime<Utc>,
 
     /// example: 0.25
     ///
@@ -173,7 +174,7 @@ pub struct QuoteFuture {
     ///
     /// Last trade time in milliseconds since Epoch
     #[serde_as(as = "TimestampMilliSeconds<i64>")]
-    pub trade_time: chrono::DateTime<chrono::Utc>,
+    pub trade_time: DateTime<Utc>,
 }
 
 /// Reference data of Future security
@@ -206,7 +207,7 @@ pub struct ReferenceFuture {
     ///
     /// Future expiration date in milliseconds since epoch
     #[serde_as(as = "TimestampMilliSeconds<i64>")]
-    pub future_expiration_date: chrono::DateTime<chrono::Utc>,
+    pub future_expiration_date: DateTime<Utc>,
 
     /// example: true
     ///

@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize, Serializer};
+use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -6,17 +7,13 @@ pub struct ErrorResponse {
     pub errors: Vec<Error>,
 }
 
-impl std::fmt::Display for ErrorResponse {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for ErrorResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.errors.is_empty() {
             return write!(f, "ErrorResponse contains no errors");
         }
 
-        let all_errors: Vec<String> = self
-            .errors
-            .iter()
-            .map(std::string::ToString::to_string)
-            .collect();
+        let all_errors: Vec<String> = self.errors.iter().map(ToString::to_string).collect();
 
         write!(
             f,
@@ -60,8 +57,8 @@ pub struct Error {
     pub source: Option<ErrorSource>,
 }
 
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
             "{{ id: {}, status: {}, title: {}, detail: {:?}, source: {:?} }}",
@@ -122,8 +119,8 @@ pub enum StatusCode {
     Unknown(i32),
 }
 
-impl std::fmt::Display for StatusCode {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for StatusCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::BadRequest => write!(f, "400 Bad Request"),
             Self::Unauthorized => write!(f, "401 Unauthorized"),

@@ -1,3 +1,4 @@
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde::Serialize;
 use serde_with::{TimestampMilliSeconds, serde_as};
@@ -85,7 +86,7 @@ pub struct QuoteMutualFund {
     ///
     /// Last trade time in milliseconds since Epoch
     #[serde_as(as = "TimestampMilliSeconds<i64>")]
-    pub trade_time: chrono::DateTime<chrono::Utc>,
+    pub trade_time: DateTime<Utc>,
 
     // Fields not explicitly defined in the official schema
     // ===================================================

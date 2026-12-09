@@ -1,12 +1,13 @@
 //! APIs to access Account Balances & Positions, to perform trading activities
 //! [API Documentation](https://developer.schwab.com/products/trader-api--individual/details/specifications/Retail%20Trader%20API%20Production)
 
+use chrono::{DateTime, Utc};
 use reqwest::{Client, RequestBuilder, StatusCode, header::HeaderMap};
 use tracing::instrument;
 
 use super::endpoints;
 use super::parameter::{Status, TransactionType};
-use super::save_raw_json;
+use super::{failure, fetch, send_request};
 use crate::api::Error;
 use crate::model;
 
@@ -38,41 +39,8 @@ impl GetAccountNumbersRequest {
     pub async fn send(self) -> Result<model::AccountNumbers, Error> {
         tracing::debug!("sending account numbers request");
 
-        let req = self.build();
-        let rsp = req.send().await.inspect_err(|e| {
-            tracing::error!(error = %e, "network request failed");
-        })?;
-
-        let status = rsp.status();
-        tracing::debug!(%status, "received response");
-
-        let body_bytes = rsp.bytes().await.inspect_err(|e| {
-            tracing::error!(error = %e, "failed to buffer response payload");
-        })?;
-
-        if !status.is_success() {
-            tracing::warn!(%status, "upstream returned error status");
-
-            let error_response = serde_json::from_slice(&body_bytes).inspect_err(|e| {
-                let body_text = String::from_utf8_lossy(&body_bytes);
-                save_raw_json("log", "ServiceError", &body_text);
-                tracing::error!(error = %e, "failed to decode service error response body; raw payload saved"); 
-            })?;
-
-            return Err(Error::Service(error_response));
-        }
-
-        let account_numbers = serde_json::from_slice(&body_bytes).inspect_err(|e| {
-            let body_text = String::from_utf8_lossy(&body_bytes);
-            save_raw_json("log", "AccountNumbers", &body_text);
-
-            tracing::error!(
-                error = %e,
-                line = %e.line(),
-                col = %e.column(),
-                "schema mismatch in AccountNumbers; raw payload saved for debugging"
-            );
-        })?;
+        let account_numbers =
+            fetch::<_, model::ServiceError>(self.build(), "AccountNumbers").await?;
 
         tracing::info!("account numbers retrieved successfully");
         Ok(account_numbers)
@@ -133,41 +101,7 @@ impl GetAccountsRequest {
     pub async fn send(self) -> Result<model::Accounts, Error> {
         tracing::debug!("sending accounts request");
 
-        let req = self.build();
-        let rsp = req.send().await.inspect_err(|e| {
-            tracing::error!(error = %e, "network request failed");
-        })?;
-
-        let status = rsp.status();
-        tracing::debug!(%status, "received response");
-
-        let body_bytes = rsp.bytes().await.inspect_err(|e| {
-            tracing::error!(error = %e, "failed to buffer response payload");
-        })?;
-
-        if !status.is_success() {
-            tracing::warn!(%status, "upstream returned error status");
-
-            let error_response = serde_json::from_slice(&body_bytes).inspect_err(|e| {
-                let body_text = String::from_utf8_lossy(&body_bytes);
-                save_raw_json("log", "ServiceError", &body_text);
-                tracing::error!(error = %e, "failed to decode service error response body; raw payload saved"); 
-            })?;
-
-            return Err(Error::Service(error_response));
-        }
-
-        let accounts = serde_json::from_slice(&body_bytes).inspect_err(|e| {
-            let body_text = String::from_utf8_lossy(&body_bytes);
-            save_raw_json("log", "Accounts", &body_text);
-
-            tracing::error!(
-                error = %e,
-                line = %e.line(),
-                col = %e.column(),
-                "schema mismatch in Accounts; raw payload saved for debugging"
-            );
-        })?;
+        let accounts = fetch::<_, model::ServiceError>(self.build(), "Accounts").await?;
 
         tracing::info!("accounts retrieved successfully");
         Ok(accounts)
@@ -238,41 +172,7 @@ impl GetAccountRequest {
     pub async fn send(self) -> Result<model::Account, Error> {
         tracing::debug!("sending account request");
 
-        let req = self.build();
-        let rsp = req.send().await.inspect_err(|e| {
-            tracing::error!(error = %e, "network request failed");
-        })?;
-
-        let status = rsp.status();
-        tracing::debug!(%status, "received response");
-
-        let body_bytes = rsp.bytes().await.inspect_err(|e| {
-            tracing::error!(error = %e, "failed to buffer response payload");
-        })?;
-
-        if !status.is_success() {
-            tracing::warn!(%status, "upstream returned error status");
-
-            let error_response = serde_json::from_slice(&body_bytes).inspect_err(|e| {
-                let body_text = String::from_utf8_lossy(&body_bytes);
-                save_raw_json("log", "ServiceError", &body_text);
-                tracing::error!(error = %e, "failed to decode service error response body; raw payload saved"); 
-            })?;
-
-            return Err(Error::Service(error_response));
-        }
-
-        let account = serde_json::from_slice(&body_bytes).inspect_err(|e| {
-            let body_text = String::from_utf8_lossy(&body_bytes);
-            save_raw_json("log", "Account", &body_text);
-
-            tracing::error!(
-                error = %e,
-                line = %e.line(),
-                col = %e.column(),
-                "schema mismatch in Account; raw payload saved for debugging"
-            );
-        })?;
+        let account = fetch::<_, model::ServiceError>(self.build(), "Account").await?;
 
         tracing::info!("account retrieved successfully");
         Ok(account)
@@ -298,13 +198,13 @@ pub struct GetAccountOrdersRequest {
     ///
     /// `to_entered_time` must also be set.
     // Valid ISO-8601 formats are :  yyyy-MM-dd'T'HH:mm:ss.SSSZ
-    from_entered_time: chrono::DateTime<chrono::Utc>,
+    from_entered_time: DateTime<Utc>,
 
     /// Specifies that no orders entered after this time should be returned.
     ///
     /// `from_entered_time` must also be set.
     // Valid ISO-8601 formats are :  yyyy-MM-dd'T'HH:mm:ss.SSSZ.
-    to_entered_time: chrono::DateTime<chrono::Utc>,
+    to_entered_time: DateTime<Utc>,
 
     /// Specifies that only orders of this status should be returned.
     ///
@@ -321,8 +221,8 @@ impl GetAccountOrdersRequest {
         client: &Client,
         access_token: String,
         account_number: String,
-        from_entered_time: chrono::DateTime<chrono::Utc>,
-        to_entered_time: chrono::DateTime<chrono::Utc>,
+        from_entered_time: DateTime<Utc>,
+        to_entered_time: DateTime<Utc>,
     ) -> Self {
         let req = client
             .get(Self::endpoint(account_number.clone()).url())
@@ -333,8 +233,8 @@ impl GetAccountOrdersRequest {
     fn new_with(
         req: RequestBuilder,
         account_number: String,
-        from_entered_time: chrono::DateTime<chrono::Utc>,
-        to_entered_time: chrono::DateTime<chrono::Utc>,
+        from_entered_time: DateTime<Utc>,
+        to_entered_time: DateTime<Utc>,
     ) -> Self {
         Self {
             req,
@@ -386,41 +286,7 @@ impl GetAccountOrdersRequest {
     pub async fn send(self) -> Result<Vec<model::Order>, Error> {
         tracing::debug!("sending account orders request");
 
-        let req = self.build();
-        let rsp = req.send().await.inspect_err(|e| {
-            tracing::error!(error = %e, "network request failed");
-        })?;
-
-        let status = rsp.status();
-        tracing::debug!(%status, "received response");
-
-        let body_bytes = rsp.bytes().await.inspect_err(|e| {
-            tracing::error!(error = %e, "failed to buffer response payload");
-        })?;
-
-        if !status.is_success() {
-            tracing::warn!(%status, "upstream returned error status");
-
-            let error_response = serde_json::from_slice(&body_bytes).inspect_err(|e| {
-                let body_text = String::from_utf8_lossy(&body_bytes);
-                save_raw_json("log", "ServiceError", &body_text);
-                tracing::error!(error = %e, "failed to decode service error response body; raw payload saved"); 
-            })?;
-
-            return Err(Error::Service(error_response));
-        }
-
-        let orders: Vec<_> = serde_json::from_slice(&body_bytes).inspect_err(|e| {
-            let body_text = String::from_utf8_lossy(&body_bytes);
-            save_raw_json("log", "Orders", &body_text);
-
-            tracing::error!(
-                error = %e,
-                line = %e.line(),
-                col = %e.column(),
-                "schema mismatch in Orders; raw payload saved for debugging"
-            );
-        })?;
+        let orders: Vec<_> = fetch::<_, model::ServiceError>(self.build(), "Orders").await?;
 
         tracing::info!(
             order_count = orders.len(),
@@ -475,10 +341,7 @@ impl PostAccountOrderRequest {
     pub async fn send(self) -> Result<Option<i64>, Error> {
         tracing::debug!("sending post order request");
 
-        let req = self.build();
-        let rsp = req.send().await.inspect_err(|e| {
-            tracing::error!(error = %e, "network request failed");
-        })?;
+        let rsp = send_request(self.build()).await?;
 
         let status = rsp.status();
         tracing::debug!(%status, "received response");
@@ -497,17 +360,7 @@ impl PostAccountOrderRequest {
 
         tracing::warn!(%status, "order creation failed");
 
-        let body_bytes = rsp.bytes().await.inspect_err(|e| {
-            tracing::error!(error = %e, "failed to buffer response payload");
-        })?;
-
-        let error_response = serde_json::from_slice(&body_bytes).inspect_err(|e| {
-            let body_text = String::from_utf8_lossy(&body_bytes);
-                save_raw_json("log", "ServiceError", &body_text);
-                tracing::error!(error = %e, "failed to decode service error response body; raw payload saved"); 
-            })?;
-
-        return Err(Error::Service(error_response));
+        Err(failure::<model::ServiceError>(rsp).await)
     }
 }
 
@@ -571,41 +424,7 @@ impl GetAccountOrderRequest {
     pub async fn send(self) -> Result<model::Order, Error> {
         tracing::debug!("sending get account order request");
 
-        let req = self.build();
-        let rsp = req.send().await.inspect_err(|e| {
-            tracing::error!(error = %e, "network request failed");
-        })?;
-
-        let status = rsp.status();
-        tracing::debug!(%status, "received response");
-
-        let body_bytes = rsp.bytes().await.inspect_err(|e| {
-            tracing::error!(error = %e, "failed to buffer response payload");
-        })?;
-
-        if !status.is_success() {
-            tracing::warn!(%status, "upstream returned error status");
-
-            let error_response = serde_json::from_slice(&body_bytes).inspect_err(|e| {
-                let body_text = String::from_utf8_lossy(&body_bytes);
-                save_raw_json("log", "ServiceError", &body_text);
-                tracing::error!(error = %e, "failed to decode service error response body; raw payload saved"); 
-            })?;
-
-            return Err(Error::Service(error_response));
-        }
-
-        let order = serde_json::from_slice(&body_bytes).inspect_err(|e| {
-            let body_text = String::from_utf8_lossy(&body_bytes);
-            save_raw_json("log", "Order", &body_text);
-
-            tracing::error!(
-                error = %e,
-                line = %e.line(),
-                col = %e.column(),
-                "schema mismatch in Order; raw payload saved for debugging"
-            );
-        })?;
+        let order = fetch::<_, model::ServiceError>(self.build(), "Order").await?;
 
         tracing::info!("order retrieved successfully");
         Ok(order)
@@ -662,10 +481,7 @@ impl DeleteAccountOrderRequest {
     pub async fn send(self) -> Result<(), Error> {
         tracing::debug!("sending delete order request");
 
-        let req = self.build();
-        let rsp = req.send().await.inspect_err(|e| {
-            tracing::error!(error = %e, "network request failed");
-        })?;
+        let rsp = send_request(self.build()).await?;
 
         let status = rsp.status();
         tracing::debug!(%status, "received response");
@@ -677,17 +493,7 @@ impl DeleteAccountOrderRequest {
 
         tracing::warn!(%status, "order deletion failed");
 
-        let body_bytes = rsp.bytes().await.inspect_err(|e| {
-            tracing::error!(error = %e, "failed to buffer response payload");
-        })?;
-
-        let error_response = serde_json::from_slice(&body_bytes).inspect_err(|e| {
-                let body_text = String::from_utf8_lossy(&body_bytes);
-                save_raw_json("log", "ServiceError", &body_text);
-                tracing::error!(error = %e, "failed to decode service error response body; raw payload saved"); 
-            })?;
-
-        Err(Error::Service(error_response))
+        Err(failure::<model::ServiceError>(rsp).await)
     }
 }
 
@@ -750,10 +556,7 @@ impl PutAccountOrderRequest {
     pub async fn send(self) -> Result<Option<i64>, Error> {
         tracing::debug!("sending put order request");
 
-        let req = self.build();
-        let rsp = req.send().await.inspect_err(|e| {
-            tracing::error!(error = %e, "network request failed");
-        })?;
+        let rsp = send_request(self.build()).await?;
 
         let status = rsp.status();
         tracing::debug!(%status, "received response");
@@ -772,17 +575,7 @@ impl PutAccountOrderRequest {
 
         tracing::warn!(%status, "order update failed");
 
-        let body_bytes = rsp.bytes().await.inspect_err(|e| {
-            tracing::error!(error = %e, "failed to buffer response payload");
-        })?;
-
-        let error_response = serde_json::from_slice(&body_bytes).inspect_err(|e| {
-                let body_text = String::from_utf8_lossy(&body_bytes);
-                save_raw_json("log", "ServiceError", &body_text);
-                tracing::error!(error = %e, "failed to decode service error response body; raw payload saved"); 
-            })?;
-
-        Err(Error::Service(error_response))
+        Err(failure::<model::ServiceError>(rsp).await)
     }
 }
 
@@ -802,13 +595,13 @@ pub struct GetAccountsOrdersRequest {
     ///
     /// `to_entered_time` must also be set.
     // Valid ISO-8601 formats are- yyyy-MM-dd'T'HH:mm:ss.SSSZ
-    from_entered_time: chrono::DateTime<chrono::Utc>,
+    from_entered_time: DateTime<Utc>,
 
     /// Specifies that no orders entered after this time should be returned.
     ///
     /// `from_entered_time` must also be set.
     // Valid ISO-8601 formats are - yyyy-MM-dd'T'HH:mm:ss.SSSZ.
-    to_entered_time: chrono::DateTime<chrono::Utc>,
+    to_entered_time: DateTime<Utc>,
 
     /// Specifies that only orders of this status should be returned.
     ///
@@ -824,8 +617,8 @@ impl GetAccountsOrdersRequest {
     pub(crate) fn new(
         client: &Client,
         access_token: String,
-        from_entered_time: chrono::DateTime<chrono::Utc>,
-        to_entered_time: chrono::DateTime<chrono::Utc>,
+        from_entered_time: DateTime<Utc>,
+        to_entered_time: DateTime<Utc>,
     ) -> Self {
         let req = client.get(Self::endpoint().url()).bearer_auth(access_token);
         Self::new_with(req, from_entered_time, to_entered_time)
@@ -833,8 +626,8 @@ impl GetAccountsOrdersRequest {
 
     fn new_with(
         req: RequestBuilder,
-        from_entered_time: chrono::DateTime<chrono::Utc>,
-        to_entered_time: chrono::DateTime<chrono::Utc>,
+        from_entered_time: DateTime<Utc>,
+        to_entered_time: DateTime<Utc>,
     ) -> Self {
         Self {
             req,
@@ -886,41 +679,7 @@ impl GetAccountsOrdersRequest {
     pub async fn send(self) -> Result<Vec<model::Order>, Error> {
         tracing::debug!("sending accounts orders request");
 
-        let req = self.build();
-        let rsp = req.send().await.inspect_err(|e| {
-            tracing::error!(error = %e, "network request failed");
-        })?;
-
-        let status = rsp.status();
-        tracing::debug!(%status, "received response");
-
-        let body_bytes = rsp.bytes().await.inspect_err(|e| {
-            tracing::error!(error = %e, "failed to buffer response payload");
-        })?;
-
-        if !status.is_success() {
-            tracing::warn!(%status, "upstream returned error status");
-
-            let error_response = serde_json::from_slice(&body_bytes).inspect_err(|e| {
-                let body_text = String::from_utf8_lossy(&body_bytes);
-                save_raw_json("log", "ServiceError", &body_text);
-                tracing::error!(error = %e, "failed to decode service error response body; raw payload saved"); 
-            })?;
-
-            return Err(Error::Service(error_response));
-        }
-
-        let orders: Vec<_> = serde_json::from_slice(&body_bytes).inspect_err(|e| {
-            let body_text = String::from_utf8_lossy(&body_bytes);
-            save_raw_json("log", "Orders", &body_text);
-
-            tracing::error!(
-                error = %e,
-                line = %e.line(),
-                col = %e.column(),
-                "schema mismatch in Orders; raw payload saved for debugging"
-            );
-        })?;
+        let orders: Vec<_> = fetch::<_, model::ServiceError>(self.build(), "Orders").await?;
 
         tracing::info!(
             order_count = orders.len(),
@@ -975,41 +734,7 @@ impl PostAccountPreviewOrderRequest {
     pub async fn send(self) -> Result<model::PreviewOrder, Error> {
         tracing::debug!("sending preview order request");
 
-        let req = self.build();
-        let rsp = req.send().await.inspect_err(|e| {
-            tracing::error!(error = %e, "network request failed");
-        })?;
-
-        let status = rsp.status();
-        tracing::debug!(%status, "received response");
-
-        let body_bytes = rsp.bytes().await.inspect_err(|e| {
-            tracing::error!(error = %e, "failed to buffer response payload");
-        })?;
-
-        if !status.is_success() {
-            tracing::warn!(%status, "upstream returned error status");
-
-            let error_response = serde_json::from_slice(&body_bytes).inspect_err(|e| {
-                let body_text = String::from_utf8_lossy(&body_bytes);
-                save_raw_json("log", "ServiceError", &body_text);
-                tracing::error!(error = %e, "failed to decode service error response body; raw payload saved"); 
-            })?;
-
-            return Err(Error::Service(error_response));
-        }
-
-        let preview_order = serde_json::from_slice(&body_bytes).inspect_err(|e| {
-            let body_text = String::from_utf8_lossy(&body_bytes);
-            save_raw_json("log", "PreviewOrder", &body_text);
-
-            tracing::error!(
-                error = %e,
-                line = %e.line(),
-                col = %e.column(),
-                "schema mismatch in PreviewOrder; raw payload saved for debugging"
-            );
-        })?;
+        let preview_order = fetch::<_, model::ServiceError>(self.build(), "PreviewOrder").await?;
 
         tracing::info!("preview order retrieved successfully");
         Ok(preview_order)
@@ -1031,22 +756,22 @@ pub struct GetAccountTransactions {
     ///
     /// [`Self::end_date`] must also be set.
     // Valid ISO-8601 formats are : yyyy-MM-dd'T'HH:mm:ss.SSSZ
-    start_date: chrono::DateTime<chrono::Utc>,
+    start_date: DateTime<Utc>,
 
     /// Specifies that no transactions entered after this time should be returned.
     ///
     /// [`Self::start_date`] must also be set.
     // Valid ISO-8601 formats are : yyyy-MM-dd'T'HH:mm:ss.SSSZ.
-    end_date: chrono::DateTime<chrono::Utc>,
+    end_date: DateTime<Utc>,
 
     /// It filters all the transaction activities based on the symbol specified.
     // NOTE: If there is any special character in the symbol, please send th encoded value.
     symbol: Option<String>,
 
-    /// Specifies that only transactions of this status should be returned.
+    /// Specifies that only transactions of these types should be returned; none means all types.
     ///
     /// Available values : `TRADE`, `RECEIVE_AND_DELIVER`, `DIVIDEND_OR_INTEREST`, `ACH_RECEIPT`, `ACH_DISBURSEMENT`, `CASH_RECEIPT`, `CASH_DISBURSEMENT`, `ELECTRONIC_FUND`, `WIRE_OUT`, `WIRE_IN`, `JOURNAL`, `MEMORANDUM`, `MARGIN_CALL`, `MONEY_MARKET`, `SMA_ADJUSTMENT`
-    types: TransactionType,
+    types: Vec<TransactionType>,
 }
 
 impl GetAccountTransactions {
@@ -1058,9 +783,9 @@ impl GetAccountTransactions {
         client: &Client,
         access_token: String,
         account_number: String,
-        start_date: chrono::DateTime<chrono::Utc>,
-        end_date: chrono::DateTime<chrono::Utc>,
-        types: TransactionType,
+        start_date: DateTime<Utc>,
+        end_date: DateTime<Utc>,
+        types: Vec<TransactionType>,
     ) -> Self {
         let req = client
             .get(Self::endpoint(account_number.clone()).url())
@@ -1071,9 +796,9 @@ impl GetAccountTransactions {
     fn new_with(
         req: RequestBuilder,
         account_number: String,
-        start_date: chrono::DateTime<chrono::Utc>,
-        end_date: chrono::DateTime<chrono::Utc>,
-        types: TransactionType,
+        start_date: DateTime<Utc>,
+        end_date: DateTime<Utc>,
+        types: Vec<TransactionType>,
     ) -> Self {
         Self {
             req,
@@ -1096,7 +821,7 @@ impl GetAccountTransactions {
             ("startDate", self.start_date.format("%+").to_string()),
             ("endDate", self.end_date.format("%+").to_string()),
         ]);
-        req = req.query(&[("types", self.types)]);
+        req = req.query(&[("types", TransactionType::query_value(&self.types))]);
         if let Some(x) = self.symbol {
             req = req.query(&[("symbol", x)]);
         }
@@ -1108,41 +833,8 @@ impl GetAccountTransactions {
     pub async fn send(self) -> Result<Vec<model::Transaction>, Error> {
         tracing::debug!("sending account transactions request");
 
-        let req = self.build();
-        let rsp = req.send().await.inspect_err(|e| {
-            tracing::error!(error = %e, "network request failed");
-        })?;
-
-        let status = rsp.status();
-        tracing::debug!(%status, "received response");
-
-        let body_bytes = rsp.bytes().await.inspect_err(|e| {
-            tracing::error!(error = %e, "failed to buffer response payload");
-        })?;
-
-        if !status.is_success() {
-            tracing::warn!(%status, "upstream returned error status");
-
-            let error_response = serde_json::from_slice(&body_bytes).inspect_err(|e| {
-                let body_text = String::from_utf8_lossy(&body_bytes);
-                save_raw_json("log", "ServiceError", &body_text);
-                tracing::error!(error = %e, "failed to decode service error response body; raw payload saved"); 
-            })?;
-
-            return Err(Error::Service(error_response));
-        }
-
-        let transactions: Vec<_> = serde_json::from_slice(&body_bytes).inspect_err(|e| {
-            let body_text = String::from_utf8_lossy(&body_bytes);
-            save_raw_json("log", "Transactions", &body_text);
-
-            tracing::error!(
-                error = %e,
-                line = %e.line(),
-                col = %e.column(),
-                "schema mismatch in Transactions; raw payload saved for debugging"
-            );
-        })?;
+        let transactions: Vec<_> =
+            fetch::<_, model::ServiceError>(self.build(), "Transactions").await?;
 
         tracing::info!(
             transaction_count = transactions.len(),
@@ -1202,41 +894,7 @@ impl GetAccountTransaction {
     pub async fn send(self) -> Result<model::Transaction, Error> {
         tracing::debug!("sending get account transaction request");
 
-        let req = self.build();
-        let rsp = req.send().await.inspect_err(|e| {
-            tracing::error!(error = %e, "network request failed");
-        })?;
-
-        let status = rsp.status();
-        tracing::debug!(%status, "received response");
-
-        let body_bytes = rsp.bytes().await.inspect_err(|e| {
-            tracing::error!(error = %e, "failed to buffer response payload");
-        })?;
-
-        if !status.is_success() {
-            tracing::warn!(%status, "upstream returned error status");
-
-            let error_response = serde_json::from_slice(&body_bytes).inspect_err(|e| {
-                let body_text = String::from_utf8_lossy(&body_bytes);
-                save_raw_json("log", "ServiceError", &body_text);
-                tracing::error!(error = %e, "failed to decode service error response body; raw payload saved"); 
-            })?;
-
-            return Err(Error::Service(error_response));
-        }
-
-        let transaction = serde_json::from_slice(&body_bytes).inspect_err(|e| {
-            let body_text = String::from_utf8_lossy(&body_bytes);
-            save_raw_json("log", "Transaction", &body_text);
-
-            tracing::error!(
-                error = %e,
-                line = %e.line(),
-                col = %e.column(),
-                "schema mismatch in Transaction; raw payload saved for debugging"
-            );
-        })?;
+        let transaction = fetch::<_, model::ServiceError>(self.build(), "Transaction").await?;
 
         tracing::info!("transaction retrieved successfully");
         Ok(transaction)
@@ -1270,41 +928,8 @@ impl GetUserPreferenceRequest {
     pub async fn send(self) -> Result<model::UserPreferences, Error> {
         tracing::debug!("sending user preference request");
 
-        let req = self.build();
-        let rsp = req.send().await.inspect_err(|e| {
-            tracing::error!(error = %e, "network request failed");
-        })?;
-
-        let status = rsp.status();
-        tracing::debug!(%status, "received response");
-
-        let body_bytes = rsp.bytes().await.inspect_err(|e| {
-            tracing::error!(error = %e, "failed to buffer response payload");
-        })?;
-
-        if !status.is_success() {
-            tracing::warn!(%status, "upstream returned error status");
-
-            let error_response = serde_json::from_slice(&body_bytes).inspect_err(|e| {
-                let body_text = String::from_utf8_lossy(&body_bytes);
-                save_raw_json("log", "ServiceError", &body_text);
-                tracing::error!(error = %e, "failed to decode service error response body; raw payload saved"); 
-            })?;
-
-            return Err(Error::Service(error_response));
-        }
-
-        let user_preferences = serde_json::from_slice(&body_bytes).inspect_err(|e| {
-            let body_text = String::from_utf8_lossy(&body_bytes);
-            save_raw_json("log", "UserPreferences", &body_text);
-
-            tracing::error!(
-                error = %e,
-                line = %e.line(),
-                col = %e.column(),
-                "schema mismatch in UserPreferences; raw payload saved for debugging"
-            );
-        })?;
+        let user_preferences =
+            fetch::<_, model::ServiceError>(self.build(), "UserPreferences").await?;
 
         tracing::info!("user preferences retrieved successfully");
         Ok(user_preferences)
@@ -1323,6 +948,7 @@ mod tests {
     use crate::to_number;
 
     use super::*;
+    use chrono::NaiveDate;
 
     #[test(tokio::test)]
     async fn test_parse_order_id_from_headers() {
@@ -1521,17 +1147,17 @@ mod tests {
         // define parameter
         let account_number = "account_number".to_string();
         let max_results = 10;
-        let from_entered_time = chrono::NaiveDate::from_ymd_opt(2015, 1, 1)
+        let from_entered_time = NaiveDate::from_ymd_opt(2015, 1, 1)
             .unwrap()
             .and_hms_milli_opt(0, 0, 1, 444)
             .unwrap()
-            .and_local_timezone(chrono::Utc)
+            .and_local_timezone(Utc)
             .unwrap();
-        let to_entered_time = chrono::NaiveDate::from_ymd_opt(2015, 1, 1)
+        let to_entered_time = NaiveDate::from_ymd_opt(2015, 1, 1)
             .unwrap()
             .and_hms_milli_opt(0, 0, 1, 444)
             .unwrap()
-            .and_local_timezone(chrono::Utc)
+            .and_local_timezone(Utc)
             .unwrap();
         let status = Status::AwaitingParentOrder;
 
@@ -1801,17 +1427,17 @@ mod tests {
 
         // define parameter
         let max_results = 10;
-        let from_entered_time = chrono::NaiveDate::from_ymd_opt(2015, 1, 1)
+        let from_entered_time = NaiveDate::from_ymd_opt(2015, 1, 1)
             .unwrap()
             .and_hms_milli_opt(0, 0, 1, 444)
             .unwrap()
-            .and_local_timezone(chrono::Utc)
+            .and_local_timezone(Utc)
             .unwrap();
-        let to_entered_time = chrono::NaiveDate::from_ymd_opt(2015, 1, 1)
+        let to_entered_time = NaiveDate::from_ymd_opt(2015, 1, 1)
             .unwrap()
             .and_hms_milli_opt(0, 0, 1, 444)
             .unwrap()
-            .and_local_timezone(chrono::Utc)
+            .and_local_timezone(Utc)
             .unwrap();
         let status = Status::AwaitingParentOrder;
 
@@ -1982,20 +1608,20 @@ mod tests {
 
         // define parameter
         let account_number = "account_number".to_string();
-        let start_date = chrono::NaiveDate::from_ymd_opt(2015, 1, 1)
+        let start_date = NaiveDate::from_ymd_opt(2015, 1, 1)
             .unwrap()
             .and_hms_milli_opt(0, 0, 1, 444)
             .unwrap()
-            .and_local_timezone(chrono::Utc)
+            .and_local_timezone(Utc)
             .unwrap();
-        let end_date = chrono::NaiveDate::from_ymd_opt(2016, 1, 1)
+        let end_date = NaiveDate::from_ymd_opt(2016, 1, 1)
             .unwrap()
             .and_hms_milli_opt(0, 0, 1, 444)
             .unwrap()
-            .and_local_timezone(chrono::Utc)
+            .and_local_timezone(Utc)
             .unwrap();
         let symbol = "VTI".to_string();
-        let types = TransactionType::ReceiveAndDeliver;
+        let types = vec![TransactionType::ReceiveAndDeliver, TransactionType::Trade];
 
         // Create a mock
         let mock = server
@@ -2004,7 +1630,7 @@ mod tests {
                 Matcher::UrlEncoded("startDate".into(), start_date.format("%+").to_string()),
                 Matcher::UrlEncoded("endDate".into(), end_date.format("%+").to_string()),
                 Matcher::UrlEncoded("symbol".into(), symbol.clone()),
-                Matcher::UrlEncoded("types".into(), "RECEIVE_AND_DELIVER".into()),
+                Matcher::UrlEncoded("types".into(), "RECEIVE_AND_DELIVER,TRADE".into()),
             ]))
             .with_status(200)
             .with_header("content-type", "application/json")
@@ -2026,7 +1652,7 @@ mod tests {
             account_number.clone(),
             start_date,
             end_date,
-            types,
+            types.clone(),
         );
 
         // check initial value

@@ -1,3 +1,4 @@
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_repr::{Deserialize_repr, Serialize_repr};
 use serde_with::{TimestampMilliSeconds, serde_as};
@@ -85,7 +86,7 @@ pub struct ExtendedMarket {
     ///
     /// Extended market quote time in milliseconds since Epoch
     #[serde_as(as = "TimestampMilliSeconds<i64>")]
-    pub quote_time: chrono::DateTime<chrono::Utc>,
+    pub quote_time: DateTime<Utc>,
 
     /// example: 12345
     ///
@@ -96,7 +97,7 @@ pub struct ExtendedMarket {
     ///
     /// Extended market trade time in milliseconds since Epoch
     #[serde_as(as = "TimestampMilliSeconds<i64>")]
-    pub trade_time: chrono::DateTime<chrono::Utc>,
+    pub trade_time: DateTime<Utc>,
 }
 
 /// Fundamentals of a security
@@ -117,7 +118,7 @@ pub struct Fundamental {
     /// pattern: yyyy-MM-dd'T'HH:mm:ssZ
     ///
     /// Declaration date in yyyy-mm-ddThh:mm:ssZ
-    pub declaration_date: Option<chrono::DateTime<chrono::Utc>>,
+    pub declaration_date: Option<DateTime<Utc>>,
 
     /// example: 0.88
     ///
@@ -127,7 +128,7 @@ pub struct Fundamental {
     /// example: 2021-05-07T00:00:00Z
     ///
     /// Dividend date in yyyy-mm-ddThh:mm:ssZ
-    pub div_ex_date: Option<chrono::DateTime<chrono::Utc>>,
+    pub div_ex_date: Option<DateTime<Utc>>,
 
     /// nullable: true
     ///
@@ -144,7 +145,7 @@ pub struct Fundamental {
     /// pattern: yyyy-MM-dd'T'HH:mm:ssZ
     ///
     /// Dividend pay date in yyyy-mm-ddThh:mm:ssZ
-    pub div_pay_date: Option<chrono::DateTime<chrono::Utc>>,
+    pub div_pay_date: Option<DateTime<Utc>>,
 
     /// example: 0.7
     ///
@@ -171,14 +172,14 @@ pub struct Fundamental {
     /// pattern: yyyy-MM-dd'T'HH:mm:ssZ
     ///
     /// Next Dividend date
-    pub next_div_ex_date: Option<chrono::DateTime<chrono::Utc>>,
+    pub next_div_ex_date: Option<DateTime<Utc>>,
 
     /// example: 2021-02-12T00:00:00Z
     ///
     /// pattern: yyyy-MM-dd'T'HH:mm:ssZ
     ///
     /// Next Dividend pay date
-    pub next_div_pay_date: Option<chrono::DateTime<chrono::Utc>>,
+    pub next_div_pay_date: Option<DateTime<Utc>>,
 
     /// example: 28.599
     ///
@@ -187,7 +188,7 @@ pub struct Fundamental {
 
     // Fields not explicitly defined in the official schema
     // ===================================================
-    pub last_earnings_date: Option<chrono::DateTime<chrono::Utc>>,
+    pub last_earnings_date: Option<DateTime<Utc>>,
     // ===================================================
 }
 
@@ -231,7 +232,7 @@ pub struct QuoteEquity {
     ///
     /// Last ask time in milliseconds since Epoch
     #[serde_as(as = "TimestampMilliSeconds<i64>")]
-    pub ask_time: chrono::DateTime<chrono::Utc>,
+    pub ask_time: DateTime<Utc>,
 
     /// example: XNYS
     ///
@@ -253,7 +254,7 @@ pub struct QuoteEquity {
     ///
     /// Last bid time in milliseconds since Epoch
     #[serde_as(as = "TimestampMilliSeconds<i64>")]
-    pub bid_time: chrono::DateTime<chrono::Utc>,
+    pub bid_time: DateTime<Utc>,
 
     /// example: 126.27
     ///
@@ -318,7 +319,7 @@ pub struct QuoteEquity {
     ///
     /// Last quote time in milliseconds since Epoch
     #[serde_as(as = "TimestampMilliSeconds<i64>")]
-    pub quote_time: chrono::DateTime<chrono::Utc>,
+    pub quote_time: DateTime<Utc>,
 
     /// example: Normal
     ///
@@ -334,7 +335,7 @@ pub struct QuoteEquity {
     ///
     /// Last trade time in milliseconds since Epoch
     #[serde_as(as = "TimestampMilliSeconds<i64>")]
-    pub trade_time: chrono::DateTime<chrono::Utc>,
+    pub trade_time: DateTime<Utc>,
 
     /// example: 0.0094
     ///
@@ -442,7 +443,7 @@ pub struct RegularMarket {
     /// Regular market trade time in milliseconds since Epoch
     #[serde_as(as = "TimestampMilliSeconds<i64>")]
     #[serde(rename = "regularMarketTradeTime")]
-    pub trade_time: chrono::DateTime<chrono::Utc>,
+    pub trade_time: DateTime<Utc>,
 }
 
 /// Asset Sub Type (only there if applicable)

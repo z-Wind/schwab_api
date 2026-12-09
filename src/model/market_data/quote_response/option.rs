@@ -1,3 +1,4 @@
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde::Serialize;
 use serde_with::{TimestampMilliSeconds, serde_as};
@@ -86,18 +87,21 @@ pub struct QuoteOption {
     /// example: 126.99
     ///
     /// Indicative Ask Price applicable only for Indicative Option Symbols
-    pub ind_ask_price: Number,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ind_ask_price: Option<Number>,
 
     /// example: 126.99
     ///
     /// Indicative Bid Price applicable only for Indicative Option Symbols
-    pub ind_bid_price: Number,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ind_bid_price: Option<Number>,
 
     /// example: 126.99
     ///
     /// Indicative Quote Time in milliseconds since Epoch applicable only for Indicative Option Symbols
-    #[serde_as(as = "TimestampMilliSeconds<i64>")]
-    pub ind_quote_time: chrono::DateTime<chrono::Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde_as(as = "Option<TimestampMilliSeconds<i64>>")]
+    pub ind_quote_time: Option<DateTime<Utc>>,
 
     /// example: -0.0067
     ///
@@ -150,7 +154,7 @@ pub struct QuoteOption {
     /// example: 317
     ///
     /// Open Interest
-    pub open_interest: Number,
+    pub open_interest: i64,
 
     /// example: 52.8
     ///
@@ -161,7 +165,7 @@ pub struct QuoteOption {
     ///
     /// Last quote time in milliseconds since Epoch
     #[serde_as(as = "TimestampMilliSeconds<i64>")]
-    pub quote_time: chrono::DateTime<chrono::Utc>,
+    pub quote_time: DateTime<Utc>,
 
     /// example: -0.3732
     ///
@@ -197,7 +201,7 @@ pub struct QuoteOption {
     ///
     /// Last trade time in milliseconds since Epoch
     #[serde_as(as = "TimestampMilliSeconds<i64>")]
-    pub trade_time: chrono::DateTime<chrono::Utc>,
+    pub trade_time: DateTime<Utc>,
 
     /// example: 3247.96
     ///
@@ -292,7 +296,7 @@ pub struct ReferenceOption {
     ///
     /// milliseconds since epoch
     #[serde_as(as = "TimestampMilliSeconds<i64>")]
-    pub last_trading_day: chrono::DateTime<chrono::Utc>,
+    pub last_trading_day: DateTime<Utc>,
 
     /// example: 100
     ///

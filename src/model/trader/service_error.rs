@@ -1,5 +1,6 @@
 use serde::Deserialize;
 use serde::Serialize;
+use std::fmt;
 
 #[serde_with::apply(
     Option => #[serde(skip_serializing_if = "Option::is_none")],
@@ -11,8 +12,8 @@ pub struct ServiceError {
     pub errors: Option<Vec<ErrorDetail>>,
 }
 
-impl std::fmt::Display for ServiceError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for ServiceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Some(ref msg) = self.message {
             write!(f, "Service Message: {msg} ")?;
         }
@@ -21,7 +22,7 @@ impl std::fmt::Display for ServiceError {
             if !details.is_empty() {
                 let error_list: Vec<String> = details
                     .iter()
-                    .map(std::string::ToString::to_string) // 呼叫 ErrorDetail 的 Display
+                    .map(ToString::to_string) // 呼叫 ErrorDetail 的 Display
                     .collect();
 
                 write!(f, "Details: [{}]", error_list.join(", "))?;
@@ -43,8 +44,8 @@ pub struct ErrorDetail {
     pub detail: String,
 }
 
-impl std::fmt::Display for ErrorDetail {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for ErrorDetail {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
             "{{ id: {}, status: {}, title: {}, detail: {} }}",

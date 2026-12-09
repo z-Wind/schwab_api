@@ -1,18 +1,40 @@
 //! APIs to access Market Data
 //! [API Documentation](https://developer.schwab.com/products/trader-api--individual/details/specifications/Market%20Data%20Production)
 
+use chrono::{DateTime, NaiveDate, Utc};
 use reqwest::{Client, RequestBuilder};
 use std::collections::HashMap;
 use tracing::instrument;
 
 use super::endpoints;
+use super::fetch;
 use super::parameter::{
     ContractType, Entitlement, FrequencyType, Market, Month, OptionChainStrategy, PeriodType,
     Projection, QuoteField, SortAttribute,
 };
-use super::save_raw_json;
 use crate::api::Error;
 use crate::{Number, model};
+
+/// Schwab answers a symbol it does not know with a `404` that has no body at all.
+///
+/// Only that exact case becomes [`Error::Quote`]: a `404` with a body is some other failure and
+/// keeps the error that describes it. This is not done in `fetch`, because for the account and
+/// order endpoints an empty `404` does not mean that a symbol is unknown.
+fn unknown_symbol(error: Error, symbol: &str) -> Error {
+    match error {
+        Error::HttpStatus { status, body }
+            if status == reqwest::StatusCode::NOT_FOUND && body.is_empty() =>
+        {
+            tracing::warn!(%symbol, "the symbol is not known to Schwab");
+            Error::Quote(model::QuoteError {
+                invalid_symbols: Some(vec![symbol.to_string()]),
+                invalid_cusips: None,
+                invalid_ssids: None,
+            })
+        }
+        other => other,
+    }
+}
 
 /// Get Quotes by list of symbols.
 #[derive(Debug)]
@@ -81,7 +103,7 @@ impl GetQuotesRequest {
         if let Some(ref fields) = self.fields {
             let field_strs = fields
                 .iter()
-                .map(super::parameter::QuoteField::as_str)
+                .map(QuoteField::as_str)
                 .collect::<Vec<_>>()
                 .join(",");
 
@@ -94,7 +116,7 @@ impl GetQuotesRequest {
             req = req.query(&[("indicative", indicative.to_string())]);
         }
 
-        tracing::debug!(field_count = %self.fields.as_ref().map_or(0, std::vec::Vec::len), "request built");
+        tracing::debug!(field_count = %self.fields.as_ref().map_or(0, Vec::len), "request built");
 
         req
     }
@@ -103,47 +125,12 @@ impl GetQuotesRequest {
     pub async fn send(self) -> Result<HashMap<String, model::QuoteResponse>, Error> {
         tracing::debug!("sending multi-quote request");
 
-        let req = self.build();
-        let rsp = req.send().await.inspect_err(|e| {
-            tracing::error!(error = %e, "network request failed");
-        })?;
-
-        let status = rsp.status();
-        tracing::debug!(%status, "received response");
-
-        let body_bytes = rsp.bytes().await.inspect_err(|e| {
-            tracing::error!(error = %e, "failed to buffer response payload");
-        })?;
-
-        if !status.is_success() {
-            tracing::warn!(%status, "upstream returned error status");
-
-            let body_text = String::from_utf8_lossy(&body_bytes);
-
-            let error_response = serde_json::from_slice(&body_bytes).inspect_err(|e| {
-                save_raw_json("log", "ErrorResponse", &body_text);
-                tracing::error!(error = %e, "failed to decode error response body; raw payload saved"); 
-            })?;
-
-            return Err(Error::Response(error_response));
-        }
-
         let map: model::QuoteResponseMap =
-            serde_json::from_slice(&body_bytes).inspect_err(|e| {
-                let body_text = String::from_utf8_lossy(&body_bytes);
-                save_raw_json("log", "QuoteResponseMap", &body_text);
-
-                tracing::error!(
-                    error = %e,
-                    line = %e.line(),
-                    col = %e.column(),
-                    "schema mismatch in QuoteResponseMap; raw payload saved for debugging"
-                );
-            })?;
+            fetch::<_, model::ErrorResponse>(self.build(), "QuoteResponseMap").await?;
 
         if let Some(e) = map.errors {
             tracing::warn!(
-                invalid_count = %e.invalid_symbols.as_ref().map_or(0, std::vec::Vec::len),
+                invalid_count = %e.invalid_symbols.as_ref().map_or(0, Vec::len),
                 valid_count = %map.responses.len(),
                 "quote response contains errors, returning partial data via Error::PartialQuote"
             );
@@ -217,7 +204,7 @@ impl GetQuoteRequest {
         if let Some(ref fields) = self.fields {
             let field_strs = fields
                 .iter()
-                .map(super::parameter::QuoteField::as_str)
+                .map(QuoteField::as_str)
                 .collect::<Vec<_>>()
                 .join(",");
 
@@ -226,7 +213,7 @@ impl GetQuoteRequest {
             }
         }
 
-        tracing::debug!(field_count = %self.fields.as_ref().map_or(0, std::vec::Vec::len), "request built");
+        tracing::debug!(field_count = %self.fields.as_ref().map_or(0, Vec::len), "request built");
 
         req
     }
@@ -236,43 +223,10 @@ impl GetQuoteRequest {
         tracing::debug!("sending quote request");
         let symbol = self.symbol.clone();
 
-        let req = self.build();
-        let rsp = req.send().await.inspect_err(|e| {
-            tracing::error!(error = %e, "network request failed");
-        })?;
-
-        let status = rsp.status();
-        tracing::debug!(%status, "received response");
-
-        let body_bytes = rsp.bytes().await.inspect_err(|e| {
-            tracing::error!(error = %e, "failed to buffer response payload");
-        })?;
-
-        if !status.is_success() {
-            tracing::warn!(%status, "upstream returned error status");
-
-            let body_text = String::from_utf8_lossy(&body_bytes);
-
-            let error_response = serde_json::from_slice(&body_bytes).inspect_err(|e| {
-                save_raw_json("log", "ErrorResponse", &body_text);
-                tracing::error!(error = %e, "failed to decode error response body; raw payload saved"); 
-            })?;
-
-            return Err(Error::Response(error_response));
-        }
-
         let mut map: model::QuoteResponseMap =
-            serde_json::from_slice(&body_bytes).inspect_err(|e| {
-                let body_text = String::from_utf8_lossy(&body_bytes);
-                save_raw_json("log", "QuoteResponseMap", &body_text);
-
-                tracing::error!(
-                    error = %e,
-                    line = %e.line(),
-                    col = %e.column(),
-                    "schema mismatch in QuoteResponseMap; raw payload saved for debugging"
-                );
-            })?;
+            fetch::<_, model::ErrorResponse>(self.build(), "QuoteResponseMap")
+                .await
+                .map_err(|e| unknown_symbol(e, &symbol))?;
 
         if let Some(e) = map.errors {
             return Err(Error::Quote(e));
@@ -330,11 +284,11 @@ pub struct GetOptionChainsRequest {
 
     /// From date
     // pattern: yyyy-MM-dd
-    from_date: Option<chrono::NaiveDate>,
+    from_date: Option<NaiveDate>,
 
     /// To date
     // pattern: yyyy-MM-dd
-    to_date: Option<chrono::NaiveDate>,
+    to_date: Option<NaiveDate>,
 
     /// Volatility to use in calculations.
     ///
@@ -454,14 +408,14 @@ impl GetOptionChainsRequest {
 
     #[allow(clippy::wrong_self_convention)]
     /// From date
-    pub fn from_date(&mut self, val: chrono::NaiveDate) -> &mut Self {
+    pub fn from_date(&mut self, val: NaiveDate) -> &mut Self {
         self.from_date = Some(val);
         self
     }
 
     #[allow(clippy::wrong_self_convention)]
     /// To date
-    pub fn to_date(&mut self, val: chrono::NaiveDate) -> &mut Self {
+    pub fn to_date(&mut self, val: NaiveDate) -> &mut Self {
         self.to_date = Some(val);
         self
     }
@@ -578,42 +532,10 @@ impl GetOptionChainsRequest {
     pub async fn send(self) -> Result<model::OptionChain, Error> {
         tracing::debug!("sending option chains request");
 
-        let req = self.build();
-        let rsp = req.send().await.inspect_err(|e| {
-            tracing::error!(error = %e, "network request failed");
-        })?;
-
-        let status = rsp.status();
-        tracing::debug!(%status, "received response");
-
-        let body_bytes = rsp.bytes().await.inspect_err(|e| {
-            tracing::error!(error = %e, "failed to buffer response payload");
-        })?;
-
-        if !status.is_success() {
-            tracing::warn!(%status, "upstream returned error status");
-
-            let body_text = String::from_utf8_lossy(&body_bytes);
-
-            let error_response = serde_json::from_slice(&body_bytes).inspect_err(|e| {
-                save_raw_json("log", "ErrorResponse", &body_text);
-                tracing::error!(error = %e, "failed to decode error response body; raw payload saved"); 
-            })?;
-
-            return Err(Error::Response(error_response));
-        }
-
-        let option_chain = serde_json::from_slice(&body_bytes).inspect_err(|e| {
-            let body_text = String::from_utf8_lossy(&body_bytes);
-            save_raw_json("log", "OptionChain", &body_text);
-
-            tracing::error!(
-                error = %e,
-                line = %e.line(),
-                col = %e.column(),
-                "schema mismatch in OptionChain; raw payload saved for debugging"
-            );
-        })?;
+        let symbol = self.symbol.clone();
+        let option_chain = fetch::<_, model::ErrorResponse>(self.build(), "OptionChain")
+            .await
+            .map_err(|e| unknown_symbol(e, &symbol))?;
 
         tracing::info!("option chain retrieved successfully");
         Ok(option_chain)
@@ -650,42 +572,10 @@ impl GetOptionExpirationChainRequest {
     pub async fn send(self) -> Result<model::ExpirationChain, Error> {
         tracing::debug!("sending option expiration chain request");
 
-        let req = self.build();
-        let rsp = req.send().await.inspect_err(|e| {
-            tracing::error!(error = %e, "network request failed");
-        })?;
-
-        let status = rsp.status();
-        tracing::debug!(%status, "received response");
-
-        let body_bytes = rsp.bytes().await.inspect_err(|e| {
-            tracing::error!(error = %e, "failed to buffer response payload");
-        })?;
-
-        if !status.is_success() {
-            tracing::warn!(%status, "upstream returned error status");
-
-            let body_text = String::from_utf8_lossy(&body_bytes);
-
-            let error_response = serde_json::from_slice(&body_bytes).inspect_err(|e| {
-                save_raw_json("log", "ErrorResponse", &body_text);
-                tracing::error!(error = %e, "failed to decode error response body; raw payload saved"); 
-            })?;
-
-            return Err(Error::Response(error_response));
-        }
-
-        let expiration_chain = serde_json::from_slice(&body_bytes).inspect_err(|e| {
-            let body_text = String::from_utf8_lossy(&body_bytes);
-            save_raw_json("log", "ExpirationChain", &body_text);
-
-            tracing::error!(
-                error = %e,
-                line = %e.line(),
-                col = %e.column(),
-                "schema mismatch in ExpirationChain; raw payload saved for debugging"
-            );
-        })?;
+        let symbol = self.symbol.clone();
+        let expiration_chain = fetch::<_, model::ErrorResponse>(self.build(), "ExpirationChain")
+            .await
+            .map_err(|e| unknown_symbol(e, &symbol))?;
 
         tracing::info!("expiration chain retrieved successfully");
         Ok(expiration_chain)
@@ -848,13 +738,13 @@ impl GetPriceHistoryRequest {
     }
 
     /// If not specified [`Self::start_date`] will be ([`Self::end_date`] - [`Self::period`]) excluding weekends and holidays.
-    pub fn start_date(&mut self, val: chrono::DateTime<chrono::Utc>) -> &mut Self {
+    pub fn start_date(&mut self, val: DateTime<Utc>) -> &mut Self {
         self.start_date = Some(val.timestamp_millis());
         self
     }
 
     /// If not specified, the [`Self::end_date`] will default to the market close of previous business day.
-    pub fn end_date(&mut self, val: chrono::DateTime<chrono::Utc>) -> &mut Self {
+    pub fn end_date(&mut self, val: DateTime<Utc>) -> &mut Self {
         self.end_date = Some(val.timestamp_millis());
         self
     }
@@ -905,42 +795,10 @@ impl GetPriceHistoryRequest {
     pub async fn send(self) -> Result<model::CandleList, Error> {
         tracing::debug!("sending price history request");
 
-        let req = self.build();
-        let rsp = req.send().await.inspect_err(|e| {
-            tracing::error!(error = %e, "network request failed");
-        })?;
-
-        let status = rsp.status();
-        tracing::debug!(%status, "received response");
-
-        let body_bytes = rsp.bytes().await.inspect_err(|e| {
-            tracing::error!(error = %e, "failed to buffer response payload");
-        })?;
-
-        if !status.is_success() {
-            tracing::warn!(%status, "upstream returned error status");
-
-            let body_text = String::from_utf8_lossy(&body_bytes);
-
-            let error_response = serde_json::from_slice(&body_bytes).inspect_err(|e| {
-                save_raw_json("log", "ErrorResponse", &body_text);
-                tracing::error!(error = %e, "failed to decode error response body; raw payload saved"); 
-            })?;
-
-            return Err(Error::Response(error_response));
-        }
-
-        let candle_list = serde_json::from_slice(&body_bytes).inspect_err(|e| {
-            let body_text = String::from_utf8_lossy(&body_bytes);
-            save_raw_json("log", "CandleList", &body_text);
-
-            tracing::error!(
-                error = %e,
-                line = %e.line(),
-                col = %e.column(),
-                "schema mismatch in CandleList; raw payload saved for debugging"
-            );
-        })?;
+        let symbol = self.symbol.clone();
+        let candle_list = fetch::<_, model::ErrorResponse>(self.build(), "CandleList")
+            .await
+            .map_err(|e| unknown_symbol(e, &symbol))?;
 
         tracing::info!("price history retrieved successfully");
         Ok(candle_list)
@@ -1033,42 +891,7 @@ impl GetMoversRequest {
     pub async fn send(self) -> Result<model::Mover, Error> {
         tracing::debug!("sending movers request");
 
-        let req = self.build();
-        let rsp = req.send().await.inspect_err(|e| {
-            tracing::error!(error = %e, "network request failed");
-        })?;
-
-        let status = rsp.status();
-        tracing::debug!(%status, "received response");
-
-        let body_bytes = rsp.bytes().await.inspect_err(|e| {
-            tracing::error!(error = %e, "failed to buffer response payload");
-        })?;
-
-        if !status.is_success() {
-            tracing::warn!(%status, "upstream returned error status");
-
-            let body_text = String::from_utf8_lossy(&body_bytes);
-
-            let error_response = serde_json::from_slice(&body_bytes).inspect_err(|e| {
-                save_raw_json("log", "ErrorResponse", &body_text);
-                tracing::error!(error = %e, "failed to decode error response body; raw payload saved"); 
-            })?;
-
-            return Err(Error::Response(error_response));
-        }
-
-        let mover = serde_json::from_slice(&body_bytes).inspect_err(|e| {
-            let body_text = String::from_utf8_lossy(&body_bytes);
-            save_raw_json("log", "Mover", &body_text);
-
-            tracing::error!(
-                error = %e,
-                line = %e.line(),
-                col = %e.column(),
-                "schema mismatch in Mover; raw payload saved for debugging"
-            );
-        })?;
+        let mover = fetch::<_, model::ErrorResponse>(self.build(), "Mover").await?;
 
         tracing::info!("movers retrieved successfully");
         Ok(mover)
@@ -1089,7 +912,7 @@ pub struct GetMarketsRequest {
     ///
     /// It will default to current day if not entered.
     // Date format:YYYY-MM-DD
-    date: Option<chrono::NaiveDate>,
+    date: Option<NaiveDate>,
 }
 
 impl GetMarketsRequest {
@@ -1114,7 +937,7 @@ impl GetMarketsRequest {
     /// Valid date range is from currentdate to 1 year from today.
     ///
     /// It will default to current day if not entered.
-    pub fn date(&mut self, val: chrono::NaiveDate) -> &mut Self {
+    pub fn date(&mut self, val: NaiveDate) -> &mut Self {
         self.date = Some(val);
         self
     }
@@ -1126,7 +949,7 @@ impl GetMarketsRequest {
         let markets_param = self
             .markets
             .iter()
-            .map(std::convert::AsRef::as_ref)
+            .map(AsRef::as_ref)
             .collect::<Vec<_>>()
             .join(",");
 
@@ -1148,42 +971,7 @@ impl GetMarketsRequest {
     pub async fn send(self) -> Result<model::Markets, Error> {
         tracing::debug!("sending markets request");
 
-        let req = self.build();
-        let rsp = req.send().await.inspect_err(|e| {
-            tracing::error!(error = %e, "network request failed");
-        })?;
-
-        let status = rsp.status();
-        tracing::debug!(%status, "received response");
-
-        let body_bytes = rsp.bytes().await.inspect_err(|e| {
-            tracing::error!(error = %e, "failed to buffer response payload");
-        })?;
-
-        if !status.is_success() {
-            tracing::warn!(%status, "upstream returned error status");
-
-            let body_text = String::from_utf8_lossy(&body_bytes);
-
-            let error_response = serde_json::from_slice(&body_bytes).inspect_err(|e| {
-                save_raw_json("log", "ErrorResponse", &body_text);
-                tracing::error!(error = %e, "failed to decode error response body; raw payload saved"); 
-            })?;
-
-            return Err(Error::Response(error_response));
-        }
-
-        let markets = serde_json::from_slice(&body_bytes).inspect_err(|e| {
-            let body_text = String::from_utf8_lossy(&body_bytes);
-            save_raw_json("log", "Markets", &body_text);
-
-            tracing::error!(
-                error = %e,
-                line = %e.line(),
-                col = %e.column(),
-                "schema mismatch in Markets; raw payload saved for debugging"
-            );
-        })?;
+        let markets = fetch::<_, model::ErrorResponse>(self.build(), "Markets").await?;
 
         tracing::info!("markets data retrieved successfully");
         Ok(markets)
@@ -1202,7 +990,7 @@ pub struct GetMarketRequest {
     ///
     /// It will default to current day if not entered.
     // Date format:YYYY-MM-DD
-    date: Option<chrono::NaiveDate>,
+    date: Option<NaiveDate>,
 }
 
 impl GetMarketRequest {
@@ -1229,7 +1017,7 @@ impl GetMarketRequest {
     /// Valid date range is from currentdate to 1 year from today.
     ///
     /// It will default to current day if not entered.
-    pub fn date(&mut self, val: chrono::NaiveDate) -> &mut Self {
+    pub fn date(&mut self, val: NaiveDate) -> &mut Self {
         self.date = Some(val);
         self
     }
@@ -1248,42 +1036,7 @@ impl GetMarketRequest {
     pub async fn send(self) -> Result<model::Markets, Error> {
         tracing::debug!("sending market request");
 
-        let req = self.build();
-        let rsp = req.send().await.inspect_err(|e| {
-            tracing::error!(error = %e, "network request failed");
-        })?;
-
-        let status = rsp.status();
-        tracing::debug!(%status, "received response");
-
-        let body_bytes = rsp.bytes().await.inspect_err(|e| {
-            tracing::error!(error = %e, "failed to buffer response payload");
-        })?;
-
-        if !status.is_success() {
-            tracing::warn!(%status, "upstream returned error status");
-
-            let body_text = String::from_utf8_lossy(&body_bytes);
-
-            let error_response = serde_json::from_slice(&body_bytes).inspect_err(|e| {
-                save_raw_json("log", "ErrorResponse", &body_text);
-                tracing::error!(error = %e, "failed to decode error response body; raw payload saved"); 
-            })?;
-
-            return Err(Error::Response(error_response));
-        }
-
-        let markets = serde_json::from_slice(&body_bytes).inspect_err(|e| {
-            let body_text = String::from_utf8_lossy(&body_bytes);
-            save_raw_json("log", "Markets", &body_text);
-
-            tracing::error!(
-                error = %e,
-                line = %e.line(),
-                col = %e.column(),
-                "schema mismatch in Markets; raw payload saved for debugging"
-            );
-        })?;
+        let markets = fetch::<_, model::ErrorResponse>(self.build(), "Markets").await?;
 
         tracing::info!("market data retrieved successfully");
         Ok(markets)
@@ -1336,42 +1089,7 @@ impl GetInstrumentsRequest {
     pub async fn send(self) -> Result<model::Instruments, Error> {
         tracing::debug!("sending instruments search request");
 
-        let req = self.build();
-        let rsp = req.send().await.inspect_err(|e| {
-            tracing::error!(error = %e, "network request failed");
-        })?;
-
-        let status = rsp.status();
-        tracing::debug!(%status, "received response");
-
-        let body_bytes = rsp.bytes().await.inspect_err(|e| {
-            tracing::error!(error = %e, "failed to buffer response payload");
-        })?;
-
-        if !status.is_success() {
-            tracing::warn!(%status, "upstream returned error status");
-
-            let body_text = String::from_utf8_lossy(&body_bytes);
-
-            let error_response = serde_json::from_slice(&body_bytes).inspect_err(|e| {
-                save_raw_json("log", "ErrorResponse", &body_text);
-                tracing::error!(error = %e, "failed to decode error response body; raw payload saved"); 
-            })?;
-
-            return Err(Error::Response(error_response));
-        }
-
-        let instruments = serde_json::from_slice(&body_bytes).inspect_err(|e| {
-            let body_text = String::from_utf8_lossy(&body_bytes);
-            save_raw_json("log", "Instruments", &body_text);
-
-            tracing::error!(
-                error = %e,
-                line = %e.line(),
-                col = %e.column(),
-                "schema mismatch in Instruments; raw payload saved for debugging"
-            );
-        })?;
+        let instruments = fetch::<_, model::ErrorResponse>(self.build(), "Instruments").await?;
 
         tracing::info!("instruments retrieved successfully");
         Ok(instruments)
@@ -1413,47 +1131,11 @@ impl GetInstrumentRequest {
         tracing::debug!("sending instrument request");
 
         let cusip_id = self.cusip_id.clone();
-        let req = self.build();
+        let data: model::Instruments =
+            fetch::<_, model::ErrorResponse>(self.build(), "Instruments").await?;
 
-        let rsp = req.send().await.inspect_err(|e| {
-            tracing::error!(error = %e, "network request failed");
-        })?;
-
-        let status = rsp.status();
-        tracing::debug!(%status, "received response");
-
-        let body_bytes = rsp.bytes().await.inspect_err(|e| {
-            tracing::error!(error = %e, "failed to buffer response payload");
-        })?;
-
-        if !status.is_success() {
-            tracing::warn!(%status, "upstream returned error status");
-
-            let body_text = String::from_utf8_lossy(&body_bytes);
-
-            let error_response = serde_json::from_slice(&body_bytes).inspect_err(|e| {
-                save_raw_json("log", "ErrorResponse", &body_text);
-                tracing::error!(error = %e, "failed to decode error response body; raw payload saved"); 
-            })?;
-
-            return Err(Error::Response(error_response));
-        }
-
-        let mut data: model::Instruments =
-            serde_json::from_slice(&body_bytes).inspect_err(|e| {
-                let body_text = String::from_utf8_lossy(&body_bytes);
-                save_raw_json("log", "Instruments", &body_text);
-
-                tracing::error!(
-                    error = %e,
-                    line = %e.line(),
-                    col = %e.column(),
-                    "schema mismatch in Instruments; raw payload saved for debugging"
-                );
-            })?;
-
-        let count = data.instruments.len();
-        let instrument = if data.instruments.is_empty() {
+        let mut instruments = data.instruments.into_iter();
+        let Some(instrument) = instruments.next() else {
             tracing::warn!(cusip = %cusip_id, "no instruments found for the given CUSIP");
 
             return Err(Error::Quote(model::QuoteError {
@@ -1461,12 +1143,10 @@ impl GetInstrumentRequest {
                 invalid_cusips: Some(vec![cusip_id]),
                 invalid_ssids: None,
             }));
-        } else {
-            data.instruments.remove(0)
         };
 
         tracing::info!(
-            remaining_results = %(count - 1),
+            remaining_results = instruments.len(),
             cusip = %cusip_id,
             "instrument retrieved successfully"
         );
@@ -1800,6 +1480,97 @@ mod tests {
     }
 
     #[test(tokio::test)]
+    async fn test_an_unknown_symbol_answered_with_an_empty_404_is_a_quote_error() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("GET", "/0050.TW/quotes")
+            .with_status(404)
+            .create_async()
+            .await;
+        let symbol = "0050.TW".to_string();
+        let req = Client::new().get(format!(
+            "{}{}",
+            server.url(),
+            GetQuoteRequest::endpoint(symbol.clone()).url_endpoint()
+        ));
+
+        let err = GetQuoteRequest::new_with(req, symbol)
+            .send()
+            .await
+            .unwrap_err();
+
+        mock.assert_async().await;
+        match err {
+            Error::Quote(model::QuoteError {
+                invalid_symbols: Some(e),
+                ..
+            }) => assert_eq!(e, vec!["0050.TW"]),
+            x => panic!("{x:?} is not QuoteError"),
+        }
+    }
+
+    #[test(tokio::test)]
+    async fn test_a_404_with_a_body_is_not_an_unknown_symbol() {
+        let mut server = mockito::Server::new_async().await;
+        let _mock = server
+            .mock("GET", "/0050.TW/quotes")
+            .with_status(404)
+            .with_body("<html>Not Found</html>")
+            .create_async()
+            .await;
+        let symbol = "0050.TW".to_string();
+        let req = Client::new().get(format!(
+            "{}{}",
+            server.url(),
+            GetQuoteRequest::endpoint(symbol.clone()).url_endpoint()
+        ));
+
+        let err = GetQuoteRequest::new_with(req, symbol)
+            .send()
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(&err, Error::HttpStatus { status, body } if status.as_u16() == 404 && !body.is_empty()),
+            "{err}"
+        );
+    }
+
+    #[test(tokio::test)]
+    async fn test_every_single_symbol_endpoint_reports_an_unknown_symbol() {
+        let mut server = mockito::Server::new_async().await;
+        let _mock = server
+            .mock("GET", mockito::Matcher::Any)
+            .with_status(404)
+            .expect_at_least(3)
+            .create_async()
+            .await;
+        let client = Client::new();
+        let get = || client.get(server.url());
+        let symbol = || "0050.TW".to_string();
+        let is_unknown = |e: Error| matches!(&e, Error::Quote(model::QuoteError { invalid_symbols: Some(s), .. }) if s == &["0050.TW"]);
+
+        assert!(is_unknown(
+            GetOptionChainsRequest::new_with(get(), symbol())
+                .send()
+                .await
+                .unwrap_err()
+        ));
+        assert!(is_unknown(
+            GetOptionExpirationChainRequest::new_with(get(), symbol())
+                .send()
+                .await
+                .unwrap_err()
+        ));
+        assert!(is_unknown(
+            GetPriceHistoryRequest::new_with(get(), symbol())
+                .send()
+                .await
+                .unwrap_err()
+        ));
+    }
+
+    #[test(tokio::test)]
     async fn test_get_quote_request_error() {
         // Request a new server from the pool
         let mut server = mockito::Server::new_async().await;
@@ -1880,8 +1651,8 @@ mod tests {
         let interval = to_number(1.1);
         let strike = to_number(2.2);
         let range = "ITM".to_string();
-        let from_date = chrono::NaiveDate::from_ymd_opt(2015, 3, 14).unwrap();
-        let to_date = chrono::NaiveDate::from_ymd_opt(2015, 5, 14).unwrap();
+        let from_date = NaiveDate::from_ymd_opt(2015, 3, 14).unwrap();
+        let to_date = NaiveDate::from_ymd_opt(2015, 5, 14).unwrap();
         let volatility = to_number(3.3);
         let underlying_price = to_number(4.4);
         let interest_rate = to_number(5.5);
@@ -2056,17 +1827,17 @@ mod tests {
         let period = 1;
         let frequency_type = FrequencyType::Minute;
         let frequency = 2;
-        let start_date = chrono::NaiveDate::from_ymd_opt(2015, 1, 1)
+        let start_date = NaiveDate::from_ymd_opt(2015, 1, 1)
             .unwrap()
             .and_hms_milli_opt(0, 0, 1, 444)
             .unwrap()
-            .and_local_timezone(chrono::Utc)
+            .and_local_timezone(Utc)
             .unwrap();
-        let end_date = chrono::NaiveDate::from_ymd_opt(2016, 1, 1)
+        let end_date = NaiveDate::from_ymd_opt(2016, 1, 1)
             .unwrap()
             .and_hms_milli_opt(0, 0, 1, 444)
             .unwrap()
-            .and_local_timezone(chrono::Utc)
+            .and_local_timezone(Utc)
             .unwrap();
         let need_extended_hours_data = true;
         let need_previous_close = false;
@@ -2211,7 +1982,7 @@ mod tests {
 
         // define parameter
         let markets = vec![Market::Equity, Market::Option];
-        let date = chrono::NaiveDate::from_ymd_opt(2015, 3, 14).unwrap();
+        let date = NaiveDate::from_ymd_opt(2015, 3, 14).unwrap();
 
         // Create a mock
         let mock = server
@@ -2263,7 +2034,7 @@ mod tests {
 
         // define parameter
         let market_id = Market::Equity;
-        let date = chrono::NaiveDate::from_ymd_opt(2015, 3, 14).unwrap();
+        let date = NaiveDate::from_ymd_opt(2015, 3, 14).unwrap();
 
         // Create a mock
         let mock = server

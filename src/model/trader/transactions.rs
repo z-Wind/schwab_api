@@ -1,5 +1,7 @@
+use chrono::{DateTime, FixedOffset, Utc};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
+use std::fmt;
 
 use super::accounts::AssetType;
 use crate::Number;
@@ -19,8 +21,8 @@ pub struct Transaction {
     pub type_field: TransactionType,
     pub status: TransactionStatus,
     pub sub_account: TransactionSubAccount,
-    pub trade_date: chrono::DateTime<chrono::Utc>,
-    pub settlement_date: Option<chrono::DateTime<chrono::FixedOffset>>,
+    pub trade_date: DateTime<Utc>,
+    pub settlement_date: Option<DateTime<FixedOffset>>,
     pub position_id: Option<i64>,
     pub order_id: Option<i64>,
     pub net_amount: Number,
@@ -57,9 +59,13 @@ pub struct TransferItem {
     pub position_effect: Option<TransferItemPositionEffect>,
 }
 
+/// Schwab sometimes returns the same key twice inside one object (e.g. a repeated `assetType`),
+/// which serde rejects as `duplicate field`.
+/// Reading the object into a [`Map`] first de-duplicates the keys (the last one wins), and only
+/// then is it deserialized into `T`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(transparent)]
-pub struct DuplicatedKey<T: DeserializeOwned>(T);
+pub struct DuplicatedKey<T>(T);
 
 impl<'de, T: DeserializeOwned> Deserialize<'de> for DuplicatedKey<T> {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
@@ -135,7 +141,7 @@ pub struct TransactionFixedIncome {
 
     #[serde(rename = "type")]
     pub type_field: TransactionFixedIncomeType,
-    pub maturity_date: chrono::DateTime<chrono::Utc>,
+    pub maturity_date: DateTime<Utc>,
     pub factor: Option<Number>,
     pub multiplier: Option<Number>,
     pub variable_rate: Option<Number>,
@@ -164,9 +170,9 @@ pub struct Future {
     pub active_contract: bool,
     #[serde(rename = "type")]
     pub type_field: FutureType,
-    pub expiration_date: chrono::DateTime<chrono::Utc>,
-    pub last_trading_date: chrono::DateTime<chrono::Utc>,
-    pub first_notice_date: chrono::DateTime<chrono::Utc>,
+    pub expiration_date: DateTime<Utc>,
+    pub last_trading_date: DateTime<Utc>,
+    pub first_notice_date: DateTime<Utc>,
     pub multiplier: Number,
 }
 
@@ -194,9 +200,9 @@ pub struct TransactionMutualFund {
     pub fund_group: String,
     #[serde(rename = "type")]
     pub type_field: TransactionMutualFundType,
-    pub exchange_cutoff_time: chrono::DateTime<chrono::Utc>,
-    pub purchase_cutoff_time: chrono::DateTime<chrono::Utc>,
-    pub redemption_cutoff_time: chrono::DateTime<chrono::Utc>,
+    pub exchange_cutoff_time: DateTime<Utc>,
+    pub purchase_cutoff_time: DateTime<Utc>,
+    pub redemption_cutoff_time: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -205,7 +211,7 @@ pub struct TransactionOption {
     #[serde(flatten)]
     pub transaction_base_instrument: TransactionBaseInstrument,
 
-    pub expiration_date: chrono::DateTime<chrono::Utc>,
+    pub expiration_date: DateTime<Utc>,
     /// xml: `OrderedMap` { "name": "optionDeliverables", "wrapped": true }
     pub option_deliverables: Vec<TransactionAPIOptionDeliverable>,
     pub option_premium_multiplier: i64,
@@ -431,8 +437,8 @@ pub enum TransactionSubAccount {
     Unknown,
 }
 
-impl std::fmt::Display for TransactionSubAccount {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for TransactionSubAccount {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let s = serde_json::to_string(self).unwrap_or_else(|_| "UNKNOWN".to_string());
         write!(f, "{}", s.replace('"', ""))
     }
